@@ -31,8 +31,101 @@ function money(v, cur) {
 const cents = (c) => money(c / 100, 'USD');
 const when = (iso) => new Date(iso).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
+/* ---------------- Colors ---------------- */
+// [light mode, dark mode]. Each passes 4.5:1 contrast for button text in both modes.
+// Keep the names in step with COLORS in prefs.js.
+const COLORS = {
+  blue: ['#3b5bdb', '#7b93ff'], purple: ['#7048e8', '#b197fc'], pink: ['#c2255c', '#f783ac'],
+  red: ['#c92a2a', '#ff8787'], orange: ['#c2410c', '#ffa94d'], green: ['#2b7a3a', '#69db7c'],
+  teal: ['#0b7285', '#3bc9db'], gray: ['#495057', '#adb5bd'],
+};
+const DEFAULT_THEME = { color: 'blue', mode: 'auto' };
+const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+const store = {
+  get() { try { return JSON.parse(localStorage.getItem('fb-theme')) || null; } catch { return null; } },
+  set(t) { try { t ? localStorage.setItem('fb-theme', JSON.stringify(t)) : localStorage.removeItem('fb-theme'); } catch { /* private mode */ } },
+};
+let myTheme = store.get() || DEFAULT_THEME, shownTheme = myTheme;
+
+function applyTheme(t) {
+  const color = COLORS[t && t.color] ? t.color : 'blue';
+  const mode = ['light', 'dark'].includes(t && t.mode) ? t.mode : 'auto';
+  shownTheme = { color, mode };
+  const root = document.documentElement;
+  root.style.setProperty('--acc-l', COLORS[color][0]);
+  root.style.setProperty('--acc-d', COLORS[color][1]);
+  if (mode === 'auto') delete root.dataset.theme; else root.dataset.theme = mode;
+  const dark = mode === 'dark' || (mode === 'auto' && darkQuery.matches);
+  document.querySelector('meta[name=theme-color]').setAttribute('content', COLORS[color][dark ? 1 : 0]);
+}
+darkQuery.addEventListener('change', () => applyTheme(shownTheme));
+applyTheme(myTheme); // before anything loads, so there is no flash
+
+async function loadMyTheme() {
+  try {
+    const r = await api('/api/prefs');
+    if (!r.ok) return;
+    const j = await r.json();
+    myTheme = { color: j.color, mode: j.mode };
+    store.set(myTheme);
+    if (!viewingOther()) applyTheme(myTheme);
+  } catch { /* keep what is showing */ }
+}
+// Parents see a child's colors while viewing that child on the Bank tab.
+const viewingOther = () => !!me && me.role === 'parent' && tab === 'bank' && $('#picker').value !== me.name;
+async function showThemeFor(name) {
+  if (!name || name === me.name) return applyTheme(myTheme);
+  try {
+    const r = await api('/api/prefs?as=' + encodeURIComponent(name));
+    if (r.ok) { const j = await r.json(); applyTheme({ color: j.color, mode: j.mode }); }
+  } catch { /* ignore */ }
+}
+
+function drawColorPicker() {
+  const box = $('#swatches');
+  box.replaceChildren();
+  Object.entries(COLORS).forEach(([name, [light, dark]]) => {
+    const b = el('button');
+    b.type = 'button';
+    b.style.setProperty('--sw-l', light);
+    b.style.setProperty('--sw-d', dark);
+    b.setAttribute('aria-label', cap(name));
+    b.setAttribute('aria-pressed', String(myTheme.color === name));
+    b.onclick = () => saveTheme({ ...myTheme, color: name });
+    box.append(b);
+  });
+  document.querySelectorAll('#modes button').forEach((b) => {
+    b.setAttribute('aria-pressed', String(myTheme.mode === b.dataset.mode));
+    b.onclick = () => saveTheme({ ...myTheme, mode: b.dataset.mode });
+  });
+}
+async function saveTheme(t) {
+  const before = myTheme;
+  myTheme = t; store.set(t); applyTheme(t); drawColorPicker();
+  if (viewingOther()) { $('#picker').value = me.name; loadBank(); } // you are looking at your own colors now
+  const msg = $('#colorsMsg');
+  msg.textContent = '';
+  try {
+    const r = await post('/api/prefs', t);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'save');
+    msg.textContent = 'Saved.';
+  } catch (e) {
+    if (e.message === 'auth') return;
+    myTheme = before; store.set(before); applyTheme(before); drawColorPicker();
+    msg.textContent = e.message === 'nodb' ? 'Colors cannot be saved yet (no database connected).' : 'Could not save. Try again.';
+  }
+}
+$('#colorsBtn').addEventListener('click', () => {
+  const box = $('#colorsBox'), open = box.hidden;
+  box.hidden = !open;
+  $('#colorsBtn').setAttribute('aria-expanded', String(open));
+  if (open) { $('#colorsMsg').textContent = ''; drawColorPicker(); }
+});
+
 function showLogin() {
   me = null;
+  myTheme = DEFAULT_THEME; store.set(null); applyTheme(DEFAULT_THEME); // the next person starts fresh
+  show('#colorsBox', false); $('#colorsBtn').setAttribute('aria-expanded', 'false');
   clearInterval(pollTimer);
   show('#app', false); show('#login', true);
 }
@@ -45,6 +138,7 @@ async function start() {
   } catch { return showLogin(); }
   show('#login', false); show('#app', true);
   $('#hello').textContent = 'Hi, ' + cap(me.name);
+  loadMyTheme();
 
   const picker = $('#picker');
   picker.replaceChildren();
@@ -75,6 +169,7 @@ function setTab(t) {
   $('#tabBank').setAttribute('aria-selected', String(t === 'bank'));
   show('#viewChores', t === 'chores');
   show('#viewBank', t === 'bank');
+  if (me.role === 'parent') { if (t === 'bank') showThemeFor($('#picker').value); else applyTheme(myTheme); }
   if (t === 'chores') loadChores(); else loadBank();
 }
 
@@ -524,7 +619,7 @@ $('#loginForm').addEventListener('submit', async (e) => {
   if (r.ok) { $('#pin').value = ''; start(); }
   else $('#loginMsg').textContent = r.status === 429 ? 'Too many tries. Wait 15 minutes and try again.' : 'Name or passcode is wrong.';
 });
-$('#picker').addEventListener('change', loadBank);
+$('#picker').addEventListener('change', () => { showThemeFor($('#picker').value); loadBank(); });
 $('#tabChores').addEventListener('click', () => setTab('chores'));
 $('#tabBank').addEventListener('click', () => setTab('bank'));
 $('#logout').addEventListener('click', async () => {

@@ -9,8 +9,13 @@
 <link rel="icon" href="/icon.svg">
 <title>Family Bank</title>
 <style>
-:root{--bg:#f2f4f8;--card:#fff;--ink:#172033;--mute:#5d6b82;--line:#e2e7f0;--accent:#3b5bdb;--pos:#1b7f5c;--neg:#b4352a;--warn:#9a6700;--on:#fff}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#10141f;--card:#192032;--ink:#eef1f8;--mute:#9aa6bd;--line:#273049;--accent:#7b93ff;--pos:#4cc99b;--neg:#ff8a7d;--warn:#e3b341;--on:#10141f}}
+:root{--bg:#f2f4f8;--card:#fff;--ink:#172033;--mute:#5d6b82;--line:#e2e7f0;--accent:var(--acc-l,#3b5bdb);--pos:#1b7f5c;--neg:#b4352a;--warn:#9a6700;--on:#fff}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#10141f;--card:#192032;--ink:#eef1f8;--mute:#9aa6bd;--line:#273049;--accent:var(--acc-d,#7b93ff);--pos:#4cc99b;--neg:#ff8a7d;--warn:#e3b341;--on:#10141f}}
+:root[data-theme=dark]{--bg:#10141f;--card:#192032;--ink:#eef1f8;--mute:#9aa6bd;--line:#273049;--accent:var(--acc-d,#7b93ff);--pos:#4cc99b;--neg:#ff8a7d;--warn:#e3b341;--on:#10141f}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .swatches button{background:var(--sw-d)}}
+:root[data-theme=dark] .swatches button{background:var(--sw-d)}
+#colorsMsg{margin-top:10px;min-height:1.4em}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box}
 html{color-scheme:light dark}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
@@ -58,6 +63,13 @@ button:disabled{opacity:.55;cursor:default}
 .days label{display:flex;align-items:center;margin:0;color:var(--ink);font-size:.95rem}
 .two{display:flex;gap:10px}.two>div{flex:1}
 .badge{display:inline-block;font-size:.75rem;font-weight:600;border-radius:99px;padding:2px 9px;border:1px solid var(--line);color:var(--mute);margin-left:6px;vertical-align:middle}
+.swatches{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0 0}
+.swatches button{width:44px;height:44px;margin:0;padding:0;border-radius:50%;background:var(--sw-l);border:3px solid var(--card);box-shadow:0 0 0 1px var(--line)}
+.swatches button[aria-pressed=true]{box-shadow:0 0 0 3px var(--ink)}
+.modes{display:flex;gap:8px;margin:8px 0 0}
+.modes button{margin:0;flex:1;background:var(--bg);color:var(--ink);border:1px solid var(--line)}
+.modes button[aria-pressed=true]{background:var(--accent);color:var(--on);border-color:var(--accent)}
+.topbtns{display:flex;gap:4px}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:no-preference){button{transition:opacity .15s}button:active{opacity:.8}}
 </style>
@@ -79,7 +91,22 @@ button:disabled{opacity:.55;cursor:default}
   <section id="app" hidden>
     <div class="top">
       <h1 id="hello"></h1>
-      <button class="quiet" id="logout" type="button">Sign out</button>
+      <div class="topbtns">
+        <button class="quiet" id="colorsBtn" type="button" aria-expanded="false" aria-controls="colorsBox">Colors</button>
+        <button class="quiet" id="logout" type="button">Sign out</button>
+      </div>
+    </div>
+    <div class="card" id="colorsBox" hidden>
+      <strong>Your colors</strong>
+      <p class="sub">Pick a color for your app. It follows you to any phone you sign in on.</p>
+      <div class="swatches" id="swatches" role="group" aria-label="App color"></div>
+      <label>Light or dark</label>
+      <div class="modes" id="modes" role="group" aria-label="Light or dark">
+        <button type="button" data-mode="auto">Auto</button>
+        <button type="button" data-mode="light">Light</button>
+        <button type="button" data-mode="dark">Dark</button>
+      </div>
+      <p class="sub" id="colorsMsg" role="status"></p>
     </div>
     <div class="tabs" role="tablist">
       <button type="button" role="tab" id="tabChores" aria-selected="true">Chores</button>
