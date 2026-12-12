@@ -63,6 +63,7 @@ async function start() {
   syncRepeat();
   setDefaultDue();
 
+  setupNotifications();
   setTab('chores');
   clearInterval(pollTimer);
   pollTimer = setInterval(() => { if (!document.hidden && tab === 'chores' && me) loadChores(true); }, 30000);
@@ -81,7 +82,7 @@ function setTab(t) {
 async function loadBank() {
   const box = $('#accounts');
   $('#appMsg').textContent = '';
-  box.replaceChildren(el('p', 'empty', 'Loading…'));
+  box.replaceChildren(el('p', 'empty', 'Loading...'));
   const as = me.role === 'parent' ? $('#picker').value : '';
   let data;
   try {
@@ -262,9 +263,23 @@ function renderChores() {
         await doAction(c.id, 'return', { note });
       }));
     });
-    section(box, 'Approved: pay in Arvest', by('approved'), (card, c) => {
-      card.append(el('p', 'meta', 'Send ' + cents(c.amountCents) + ' to ' + cap(c.claimedBy) + ' in the Arvest app, then tap Paid.'));
-      card.append(actionBtn('Mark paid', '', () => doAction(c.id, 'paid')));
+    // Approved chores, one group per child, with a total and a button to mark the whole group paid.
+    const approved = by('approved');
+    [...new Set(approved.map((c) => c.claimedBy))].forEach((kid) => {
+      const group = approved.filter((c) => c.claimedBy === kid);
+      const total = group.reduce((s, c) => s + (c.amountCents || 0), 0);
+      section(box, 'Pay ' + cap(kid) + ': ' + cents(total) + ' (' + group.length + (group.length === 1 ? ' chore)' : ' chores)'), group, (card, c) => {
+        card.append(actionBtn('Mark paid', 'alt', () => doAction(c.id, 'paid')));
+      });
+      box.append(el('p', 'meta', 'Send ' + cents(total) + ' to ' + cap(kid) + ' in the Arvest app, then tap below.'));
+      box.append(actionBtn('Mark all paid (' + cents(total) + ')', '', async () => {
+        if (!confirm('Mark ' + group.length + (group.length === 1 ? ' chore' : ' chores') + ' paid for ' + cap(kid) + ' (' + cents(total) + ')?')) return;
+        try {
+          const r = await post('/api/chores/pay-all', { child: kid, ids: group.map((c) => c.id) });
+          $('#choreMsg').textContent = r.ok ? '' : 'That did not work. Try again.';
+        } catch (e) { if (e.message !== 'auth') $('#choreMsg').textContent = 'Could not reach the server.'; }
+        await loadChores(true);
+      }));
     });
     section(box, 'In progress', by('claimed'), (card, c) => {
       card.append(actionBtn('Release to list', 'alt', () => doAction(c.id, 'release')));
@@ -275,9 +290,24 @@ function renderChores() {
     });
     const old = lastChores.filter((c) => ['paid', 'expired', 'cancelled', 'declined'].includes(c.status));
     section(box, 'Recent (last 30 days)', old, (card, c) => {
-      card.append(el('p', 'meta', cap(c.status) + (c.claimedBy ? ' · ' + cap(c.claimedBy) : '')));
+      card.append(el('p', 'meta', cap(c.status) + (c.claimedBy ? ' - ' + cap(c.claimedBy) : '')));
       if (c.status === 'expired' || c.status === 'cancelled') card.append(actionBtn('Repost', 'alt', () => repost(c)));
+      card.append(actionBtn('Delete', 'alt', async () => {
+        if (!confirm('Remove "' + c.title + '" from the list?')) return;
+        await doAction(c.id, 'delete');
+      }));
     });
+    if (old.length) {
+      const clr = actionBtn('Clear all finished (' + old.length + ')', 'alt', async () => {
+        if (!confirm('Remove all ' + old.length + ' finished chores from the list? Open and unpaid chores stay.')) return;
+        try {
+          const r = await post('/api/chores/clear-finished');
+          $('#choreMsg').textContent = r.ok ? '' : 'That did not work. Try again.';
+        } catch (e) { if (e.message !== 'auth') $('#choreMsg').textContent = 'Could not reach the server.'; }
+        await loadChores(true);
+      });
+      box.append(clr);
+    }
   } else {
     const mine = by('claimed');
     section(box, 'Available', by('open'), (card, c) => {
@@ -332,7 +362,7 @@ function renderRecurring() {
     if (!t.active) title.append(el('span', 'badge', 'Paused'));
     row.append(title, el('span', 'pay', cents(t.amountCents)));
     card.append(row);
-    card.append(el('p', 'meta', daysText(t.days) + ' · appears ' + clock(t.postTime) + ', due ' + clock(t.dueTime)));
+    card.append(el('p', 'meta', daysText(t.days) + ' - appears ' + clock(t.postTime) + ', due ' + clock(t.dueTime)));
     card.append(el('p', 'meta', t.assignedTo ? 'Only ' + cap(t.assignedTo) : 'Either child'));
     card.append(actionBtn(t.active ? 'Pause' : 'Resume', 'alt', () => doRecurring(t.id, 'pause', { active: !t.active })));
     card.append(actionBtn('Delete', 'alt', async () => {
@@ -409,6 +439,80 @@ $('#choreForm').addEventListener('submit', async (e) => {
   loadChores(true);
 });
 
+/* ---------------- Notifications ---------------- */
+const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const installed = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+let pushKey = null;
+
+async function currentSub() {
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+async function setupNotifications() {
+  const box = $('#notifBox');
+  box.hidden = true;
+  try {
+    const k = await (await api('/api/push/key')).json();
+    if (!k.enabled) return;
+    pushKey = k.key;
+  } catch { return; }
+  box.hidden = false;
+  const text = $('#notifText'), btn = $('#notifBtn'), test = $('#notifTest');
+  btn.hidden = false; test.hidden = true;
+  if (!('serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window)) {
+    btn.hidden = true;
+    text.textContent = isIos && !installed
+      ? 'On iPhone, tap Share, then Add to Home Screen, then open Family Bank from that icon. The Turn on button appears there.'
+      : 'This browser cannot show notifications.';
+    return;
+  }
+  if (Notification.permission === 'denied') {
+    btn.hidden = true;
+    text.textContent = 'Notifications are blocked for this app. Turn them on in your phone settings, then reopen the app.';
+    return;
+  }
+  const sub = await currentSub().catch(() => null);
+  const on = !!sub && Notification.permission === 'granted';
+  if (on) await post('/api/push/subscribe', { subscription: sub.toJSON() }).catch(() => {}); // keeps this phone tied to this person
+  text.textContent = on
+    ? (me.role === 'parent' ? 'On. You will be told when a chore is ready to check.' : 'On. You will be told about new chores and when you get paid.')
+    : (me.role === 'parent' ? 'Get a buzz when a child finishes a chore.' : 'Get a buzz for new chores and when you get paid.');
+  btn.textContent = on ? 'Turn off' : 'Turn on';
+  test.hidden = !on;
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try { on ? await turnOffPush() : await turnOnPush(); } catch (e) {
+      if (e.message !== 'auth') text.textContent = 'That did not work. Try again.';
+      btn.disabled = false; return;
+    }
+    btn.disabled = false;
+    setupNotifications();
+  };
+  test.onclick = async () => {
+    test.disabled = true;
+    try {
+      const r = await post('/api/push/test');
+      const j = await r.json().catch(() => ({}));
+      text.textContent = j.sent ? 'Sent. It should arrive in a few seconds.' : 'Nothing was sent. Turn it off and on again.';
+    } catch (e) { /* ignore */ }
+    test.disabled = false;
+  };
+}
+async function turnOnPush() {
+  if ((await Notification.requestPermission()) !== 'granted') throw new Error('denied');
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: Uint8Array.from(atob(pushKey.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)) });
+  const r = await post('/api/push/subscribe', { subscription: sub.toJSON() });
+  if (!r.ok) throw new Error('server');
+}
+async function turnOffPush() {
+  const sub = await currentSub();
+  if (!sub) return;
+  await post('/api/push/unsubscribe', { endpoint: sub.endpoint }).catch(() => {});
+  await sub.unsubscribe();
+}
+
 /* ---------------- Login and wiring ---------------- */
 $('#loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -423,7 +527,11 @@ $('#loginForm').addEventListener('submit', async (e) => {
 $('#picker').addEventListener('change', loadBank);
 $('#tabChores').addEventListener('click', () => setTab('chores'));
 $('#tabBank').addEventListener('click', () => setTab('bank'));
-$('#logout').addEventListener('click', async () => { await fetch('/api/logout', { method: 'POST' }); showLogin(); });
+$('#logout').addEventListener('click', async () => {
+  // Stop sending this person's notifications to this phone, so the next person to sign in does not get them.
+  try { const s = await currentSub(); if (s) { await post('/api/push/unsubscribe', { endpoint: s.endpoint }); await s.unsubscribe(); } } catch (e) { /* fine */ }
+  await fetch('/api/logout', { method: 'POST' }); showLogin();
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden && me && tab === 'chores') loadChores(true); });
 
 start();

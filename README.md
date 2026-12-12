@@ -48,6 +48,21 @@ Chores a child did on their own:
 
 Not built yet: push notifications, transaction notes.
 
+## Notifications (optional, free)
+
+Parents get a buzz when a child finishes a chore or reports one. Children get a buzz for new chores, for approval, when a chore is sent back, and when they are paid. Messages are one short sentence. No bank numbers are ever sent.
+
+1. On your computer, in this folder, run `npm run vapid`. It prints three lines.
+2. Put those three lines in `.env` (to test on your computer) and in Render's Environment page. Change `YOUR-EMAIL-HERE` to your real email. The private key is a secret, so never paste it in a chat or upload it to GitHub.
+3. Upload the new files to GitHub and let Render redeploy.
+4. On each phone, open the app, and on the Chores tab tap **Turn on**, then **Allow**. Tap **Send a test** to check.
+
+Notes:
+- On an iPhone, it only works from the Home Screen icon (Share, then Add to Home Screen), on iOS 16.4 or newer.
+- Signing out turns notifications off on that phone. Sign in and tap Turn on again.
+- A repeating chore that appears on its own does not send a notification. Notifications go out when something is done by a person.
+- If the three settings are missing, the card does not show and nothing else changes.
+
 ## Safety
 - `.env` holds your bank access. Never share it, commit it, or paste it anywhere.
 - Children only ever receive their own account's data. Parents can view anyone's.

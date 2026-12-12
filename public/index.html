@@ -88,6 +88,12 @@ button:disabled{opacity:.55;cursor:default}
 
     <div id="viewChores">
       <p class="msg" id="choreMsg" role="alert"></p>
+      <div class="card" id="notifBox" hidden>
+        <strong>Notifications</strong>
+        <p class="sub" id="notifText"></p>
+        <button type="button" class="small" id="notifBtn">Turn on</button>
+        <button type="button" class="small alt" id="notifTest" hidden>Send a test</button>
+      </div>
       <form class="card" id="choreForm" hidden>
         <strong>New chore</strong>
         <label for="cTitle">Chore</label>

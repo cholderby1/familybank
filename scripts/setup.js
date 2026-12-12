@@ -13,7 +13,7 @@ const envFile = path.join(root, '.env');
 const usersFile = path.join(root, 'data', 'users.json');
 const [cmd, ...args] = process.argv.slice(2);
 
-function init() {
+async function init() {
   if (fs.existsSync(envFile)) return console.log('.env already exists. Open it and make sure it has the lines shown in the README.');
   fs.writeFileSync(envFile,
     'PLAID_CLIENT_ID=\nPLAID_SECRET=\nPLAID_ENV=production\nSESSION_SECRET=' + crypto.randomBytes(32).toString('hex') + '\n',

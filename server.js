@@ -183,6 +183,7 @@ app.get('/api/accounts', auth, async (req, res) => {
   }
 });
 
+require('./push').mount(app, { auth });
 require('./chores')(app, { auth, loadUsers });
 
 app.listen(PORT, () => console.log('Family bank viewer on port ' + PORT));

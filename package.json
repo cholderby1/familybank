@@ -10,7 +10,8 @@
     "init": "node scripts/setup.js init",
     "link": "node --env-file=.env scripts/link.js",
     "accounts": "node --env-file=.env scripts/setup.js accounts",
-    "adduser": "node scripts/setup.js adduser"
+    "adduser": "node scripts/setup.js adduser",
+    "vapid": "node scripts/vapid.js"
   },
   "dependencies": {
     "express": "^4.21.2",
