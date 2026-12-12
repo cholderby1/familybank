@@ -1,0 +1,269 @@
+'use strict';
+// Chore list: stored in Postgres (Neon). Bank data is never stored here.
+const express = require('express');
+const { Pool } = require('pg');
+
+const LIMIT = Number(process.env.MAX_ACTIVE_CHORES) || 3;
+const PENDING_LIMIT = Number(process.env.MAX_PENDING_REPORTS) || 5;
+const TZ = process.env.TIMEZONE || 'America/Chicago';
+const pool = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL, max: 3, connectionTimeoutMillis: 20000, idleTimeoutMillis: 10000 })
+  : null;
+if (pool) pool.on('error', (e) => console.error('db idle error', e.message));
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS chores (
+  id SERIAL PRIMARY KEY,
+  title TEXT NOT NULL,
+  details TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+  assigned_to TEXT,
+  due_at TIMESTAMPTZ NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  claimed_by TEXT,
+  claimed_at TIMESTAMPTZ,
+  done_at TIMESTAMPTZ,
+  approved_at TIMESTAMPTZ,
+  paid_at TIMESTAMPTZ,
+  review_note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE chores ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'posted';
+ALTER TABLE chores ADD COLUMN IF NOT EXISTS template_id INTEGER;
+ALTER TABLE chores ADD COLUMN IF NOT EXISTS occurrence DATE;
+CREATE UNIQUE INDEX IF NOT EXISTS chores_one_per_day ON chores (template_id, occurrence) WHERE template_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS chore_templates (
+  id SERIAL PRIMARY KEY,
+  title TEXT NOT NULL,
+  details TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+  assigned_to TEXT,
+  days INTEGER[] NOT NULL,
+  post_time TIME NOT NULL,
+  due_time TIME NOT NULL,
+  active BOOLEAN NOT NULL DEFAULT true,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);`;
+let ready = null;
+const init = () => (ready ||= pool.query(SCHEMA).catch((e) => { ready = null; throw e; }));
+
+const hhmm = (t) => String(t).slice(0, 5);
+const map = (r) => ({
+  id: r.id, title: r.title, details: r.details, amountCents: r.amount_cents,
+  assignedTo: r.assigned_to, dueAt: r.due_at, status: r.status,
+  claimedBy: r.claimed_by, doneAt: r.done_at, reviewNote: r.review_note,
+  kind: r.kind, repeats: r.template_id != null,
+});
+const mapTemplate = (r) => ({
+  id: r.id, title: r.title, details: r.details, amountCents: r.amount_cents,
+  assignedTo: r.assigned_to, days: r.days, postTime: hhmm(r.post_time), dueTime: hhmm(r.due_time), active: r.active,
+});
+const bad = (res, message) => res.status(400).json({ error: 'bad', message });
+const idOf = (req) => { const n = Number(req.params.id); return Number.isInteger(n) && n > 0 ? n : 0; };
+const wrap = (fn) => async (req, res) => {
+  try { await fn(req, res); } catch (e) { console.error('chores', e.message); res.status(500).json({ error: 'server' }); }
+};
+const needParent = (req, res, next) => (req.user.role === 'parent' ? next() : res.status(403).json({ error: 'forbidden' }));
+const needChild = (req, res, next) => (req.user.role === 'child' ? next() : res.status(403).json({ error: 'forbidden' }));
+const parseCents = (v) => {
+  const s = String(v ?? '').trim();
+  const c = s === '' ? NaN : Math.round(Number(s) * 100);
+  return Number.isFinite(c) && c >= 0 && c <= 50000 ? c : null;
+};
+const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+// Post today's copy of each repeating chore. Safe to run any time and from several
+// requests at once: the unique index means a day can only ever get one copy.
+const GENERATE = `
+INSERT INTO chores (title, details, amount_cents, assigned_to, due_at, created_by, template_id, occurrence)
+SELECT t.title, t.details, t.amount_cents, t.assigned_to,
+       ((l.d + t.due_time) AT TIME ZONE $1), t.created_by, t.id, l.d
+FROM chore_templates t
+CROSS JOIN LATERAL (SELECT (now() AT TIME ZONE $1)::date AS d, (now() AT TIME ZONE $1)::time AS tm) l
+WHERE t.active
+  AND EXTRACT(DOW FROM l.d)::int = ANY(t.days)
+  AND l.tm >= t.post_time
+  AND ((l.d + t.due_time) AT TIME ZONE $1) > now()
+ON CONFLICT (template_id, occurrence) WHERE template_id IS NOT NULL DO NOTHING`;
+
+module.exports = function mount(app, { auth, loadUsers }) {
+  const r = express.Router();
+  r.use((req, res, next) => (pool ? next() : res.status(503).json({ error: 'nodb' })));
+  r.use(auth);
+  r.use((req, res, next) => (req.method === 'POST' && !req.is('json') ? res.status(415).json({ error: 'type' }) : next()));
+  r.use(async (req, res, next) => {
+    try { await init(); next(); } catch (e) { console.error('db init', e.message); res.status(503).json({ error: 'db' }); }
+  });
+
+  const kidNames = () => loadUsers().filter((u) => u.role === 'child').map((u) => u.name);
+
+  // List. Repeating chores are posted and old open chores expire here, whenever anyone asks.
+  r.get('/', wrap(async (req, res) => {
+    await pool.query(GENERATE, [TZ]);
+    await pool.query("UPDATE chores SET status='expired' WHERE status='open' AND due_at <= now()");
+    const q = req.user.role === 'parent'
+      ? pool.query(`SELECT * FROM chores WHERE status IN ('open','claimed','done','approved')
+          OR due_at > now() - interval '30 days' ORDER BY due_at LIMIT 300`)
+      : pool.query(`SELECT * FROM chores WHERE (status='open' AND kind='posted' AND (assigned_to IS NULL OR assigned_to=$1))
+          OR (claimed_by=$1 AND (status IN ('claimed','done','approved') OR due_at > now() - interval '30 days'))
+          ORDER BY due_at LIMIT 300`, [req.user.name]);
+    res.json({ chores: (await q).rows.map(map), limit: LIMIT });
+  }));
+
+  // ---- Repeating chores (parents) ----
+  r.get('/recurring', needParent, wrap(async (req, res) => {
+    const x = await pool.query('SELECT * FROM chore_templates ORDER BY id');
+    res.json({ recurring: x.rows.map(mapTemplate), timezone: TZ });
+  }));
+
+  r.post('/recurring', needParent, wrap(async (req, res) => {
+    const b = req.body || {};
+    const title = String(b.title || '').trim();
+    const details = String(b.details || '').trim();
+    const cents = parseCents(b.amount);
+    const to = b.assignedTo ? String(b.assignedTo) : null;
+    const days = Array.isArray(b.days) ? [...new Set(b.days.map(Number))].filter((n) => Number.isInteger(n) && n >= 0 && n <= 6).sort() : [];
+    const post = String(b.postTime || ''), due = String(b.dueTime || '');
+    if (!title || title.length > 80) return bad(res, 'Give the chore a name (80 characters max).');
+    if (details.length > 1500) return bad(res, 'Instructions are too long (1500 characters max).');
+    if (cents === null) return bad(res, 'Pay must be between $0 and $500.');
+    if (to && !kidNames().includes(to)) return bad(res, 'That child does not exist.');
+    if (!days.length) return bad(res, 'Pick at least one day.');
+    if (!TIME.test(post) || !TIME.test(due)) return bad(res, 'Pick a post time and a due time.');
+    if (due <= post) return bad(res, 'The due time must be later than the post time, on the same day.');
+    const x = await pool.query(
+      `INSERT INTO chore_templates (title, details, amount_cents, assigned_to, days, post_time, due_time, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [title, details, cents, to, days, post, due, req.user.name]);
+    await pool.query(GENERATE, [TZ]);
+    res.json({ recurring: mapTemplate(x.rows[0]) });
+  }));
+
+  r.post('/recurring/:id/pause', needParent, wrap(async (req, res) => {
+    const id = idOf(req);
+    const active = req.body && req.body.active === true;
+    const x = id && await pool.query('UPDATE chore_templates SET active=$2 WHERE id=$1 RETURNING *', [id, active]);
+    if (!x || !x.rowCount) return res.status(404).json({ error: 'nochore' });
+    if (active) await pool.query(GENERATE, [TZ]);
+    res.json({ recurring: mapTemplate(x.rows[0]) });
+  }));
+
+  r.post('/recurring/:id/delete', needParent, wrap(async (req, res) => {
+    const id = idOf(req);
+    const x = id && await pool.query('DELETE FROM chore_templates WHERE id=$1 RETURNING id', [id]);
+    if (!x || !x.rowCount) return res.status(404).json({ error: 'nochore' });
+    await pool.query("UPDATE chores SET status='cancelled' WHERE template_id=$1 AND status='open'", [id]);
+    res.json({ ok: true });
+  }));
+
+  // ---- One-time chore (parents) ----
+  r.post('/', needParent, wrap(async (req, res) => {
+    const b = req.body || {};
+    const title = String(b.title || '').trim();
+    const details = String(b.details || '').trim();
+    const cents = parseCents(b.amount);
+    const due = new Date(b.dueAt);
+    const to = b.assignedTo ? String(b.assignedTo) : null;
+    if (!title || title.length > 80) return bad(res, 'Give the chore a name (80 characters max).');
+    if (details.length > 1500) return bad(res, 'Instructions are too long (1500 characters max).');
+    if (cents === null) return bad(res, 'Pay must be between $0 and $500.');
+    if (!(due > new Date())) return bad(res, 'Pick a due time in the future.');
+    if (to && !kidNames().includes(to)) return bad(res, 'That child does not exist.');
+    const x = await pool.query(
+      `INSERT INTO chores (title, details, amount_cents, assigned_to, due_at, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [title, details, cents, to, due.toISOString(), req.user.name]);
+    res.json({ chore: map(x.rows[0]) });
+  }));
+
+  // ---- Child reports something they did on their own. The parent sets the pay. ----
+  r.post('/self', needChild, wrap(async (req, res) => {
+    const b = req.body || {};
+    const title = String(b.title || '').trim();
+    const details = String(b.details || '').trim();
+    if (!title || title.length > 80) return bad(res, 'Say what you did (80 characters max).');
+    if (details.length > 1500) return bad(res, 'That is too long (1500 characters max).');
+    const x = await pool.query(
+      `INSERT INTO chores (title, details, amount_cents, assigned_to, due_at, status, claimed_by, done_at, created_by, kind)
+       SELECT $1,$2,0,$3,now(),'done',$3,now(),$3,'self'
+       WHERE (SELECT count(*) FROM chores WHERE kind='self' AND status='done' AND claimed_by=$3) < $4
+       RETURNING *`,
+      [title, details, req.user.name, PENDING_LIMIT]);
+    if (!x.rowCount) return res.status(409).json({ error: 'pending', limit: PENDING_LIMIT });
+    res.json({ chore: map(x.rows[0]) });
+  }));
+
+  // ---- Claim: one statement decides the winner, so two kids cannot both get it. ----
+  r.post('/:id/claim', needChild, wrap(async (req, res) => {
+    const id = idOf(req), me = req.user.name;
+    if (!id) return res.status(404).json({ error: 'nochore' });
+    const x = await pool.query(
+      `UPDATE chores SET status='claimed', claimed_by=$2, claimed_at=now(), review_note=''
+       WHERE id=$1 AND kind='posted' AND status='open' AND due_at > now() AND (assigned_to IS NULL OR assigned_to=$2)
+         AND (SELECT count(*) FROM chores WHERE claimed_by=$2 AND status='claimed') < $3
+       RETURNING *`, [id, me, LIMIT]);
+    if (x.rowCount) return res.json({ chore: map(x.rows[0]) });
+    const c = (await pool.query('SELECT status, assigned_to, due_at FROM chores WHERE id=$1 AND kind=\'posted\'', [id])).rows[0];
+    if (!c) return res.status(404).json({ error: 'nochore' });
+    const why = c.status !== 'open' ? 'taken'
+      : c.assigned_to && c.assigned_to !== me ? 'forbidden'
+      : new Date(c.due_at) <= new Date() ? 'expired' : 'limit';
+    res.status(409).json({ error: why, limit: LIMIT });
+  }));
+
+  // Approve. For a self-reported chore the parent must enter the pay; $0 closes it with no payment.
+  r.post('/:id/approve', needParent, wrap(async (req, res) => {
+    const id = idOf(req);
+    if (!id) return res.status(404).json({ error: 'nochore' });
+    const cur = (await pool.query("SELECT kind FROM chores WHERE id=$1 AND status='done'", [id])).rows[0];
+    if (!cur) return res.status(409).json({ error: 'state' });
+    let cents = null;
+    if (cur.kind === 'self') {
+      cents = parseCents((req.body || {}).amount);
+      if (cents === null) return bad(res, 'Enter the pay for this one, from $0 to $500.');
+    }
+    const x = await pool.query(
+      `UPDATE chores SET
+         amount_cents = COALESCE($2, amount_cents),
+         status = CASE WHEN COALESCE($2, amount_cents) = 0 THEN 'paid' ELSE 'approved' END,
+         approved_at = now(),
+         paid_at = CASE WHEN COALESCE($2, amount_cents) = 0 THEN now() ELSE NULL END
+       WHERE id=$1 AND status='done' RETURNING *`, [id, cents]);
+    if (!x.rowCount) return res.status(409).json({ error: 'state' });
+    res.json({ chore: map(x.rows[0]) });
+  }));
+
+  const act = (name, guard, sql, params) =>
+    r.post(`/:id/${name}`, guard, wrap(async (req, res) => {
+      const id = idOf(req);
+      if (!id) return res.status(404).json({ error: 'nochore' });
+      const x = await pool.query(sql, params(req, id));
+      if (!x.rowCount) return res.status(409).json({ error: 'state' });
+      res.json({ chore: map(x.rows[0]) });
+    }));
+
+  const note = (req) => String((req.body || {}).note || '').slice(0, 200);
+  act('done', needChild,
+    "UPDATE chores SET status='done', done_at=now() WHERE id=$1 AND claimed_by=$2 AND status='claimed' AND kind='posted' RETURNING *",
+    (req, id) => [id, req.user.name]);
+  act('return', needParent,
+    "UPDATE chores SET status='claimed', done_at=NULL, review_note=$2 WHERE id=$1 AND status='done' AND kind='posted' RETURNING *",
+    (req, id) => [id, note(req)]);
+  act('decline', needParent,
+    "UPDATE chores SET status='declined', review_note=$2 WHERE id=$1 AND status='done' AND kind='self' RETURNING *",
+    (req, id) => [id, note(req)]);
+  act('paid', needParent,
+    "UPDATE chores SET status='paid', paid_at=now() WHERE id=$1 AND status='approved' RETURNING *",
+    (req, id) => [id]);
+  act('release', needParent,
+    `UPDATE chores SET status = CASE WHEN due_at > now() THEN 'open' ELSE 'expired' END,
+       claimed_by=NULL, claimed_at=NULL WHERE id=$1 AND status='claimed' RETURNING *`,
+    (req, id) => [id]);
+  act('cancel', needParent,
+    "UPDATE chores SET status='cancelled' WHERE id=$1 AND status IN ('open','claimed') RETURNING *",
+    (req, id) => [id]);
+
+  app.use('/api/chores', r);
+};
