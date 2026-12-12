@@ -9,22 +9,32 @@
 <link rel="icon" href="/icon.svg">
 <title>Family Bank</title>
 <style>
-:root{--bg:#f2f4f8;--card:#fff;--ink:#172033;--mute:#5d6b82;--line:#e2e7f0;--accent:#3b5bdb;--pos:#1b7f5c;--neg:#b4352a;--on:#fff}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#10141f;--card:#192032;--ink:#eef1f8;--mute:#9aa6bd;--line:#273049;--accent:#7b93ff;--pos:#4cc99b;--neg:#ff8a7d;--on:#10141f}}
+:root{--bg:#f2f4f8;--card:#fff;--ink:#172033;--mute:#5d6b82;--line:#e2e7f0;--accent:#3b5bdb;--pos:#1b7f5c;--neg:#b4352a;--warn:#9a6700;--on:#fff}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#10141f;--card:#192032;--ink:#eef1f8;--mute:#9aa6bd;--line:#273049;--accent:#7b93ff;--pos:#4cc99b;--neg:#ff8a7d;--warn:#e3b341;--on:#10141f}}
 *{box-sizing:border-box}
 html{color-scheme:light dark}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
 main{max-width:520px;margin:0 auto;padding:16px}
 h1{font-size:1.25rem;margin:8px 0 16px}
+h2{font-size:1rem;margin:20px 0 8px;color:var(--mute);font-weight:600}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
 label{display:block;font-size:.9rem;color:var(--mute);margin:12px 0 4px}
-input,select{width:100%;font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:12px}
-input:focus-visible,select:focus-visible,button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+input[type=checkbox]{width:auto;margin:0 6px 0 0}
+input,select,textarea{width:100%;font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:12px}
+textarea{resize:vertical;min-height:110px}
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:12px 16px;background:var(--accent);color:var(--on);width:100%;margin-top:16px;cursor:pointer}
 button.quiet{background:none;color:var(--mute);width:auto;margin:0;padding:6px 8px;font-weight:500}
+button.small{width:auto;margin:10px 8px 0 0;padding:9px 14px;font-size:.92rem}
+button.alt{background:var(--bg);color:var(--ink);border:1px solid var(--line)}
+button:disabled{opacity:.55;cursor:default}
 .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
 .top h1{margin:0}
+.tabs{display:flex;gap:8px;margin:8px 0 12px}
+.tabs button{margin:0;background:var(--card);color:var(--mute);border:1px solid var(--line);flex:1}
+.tabs button[aria-selected=true]{background:var(--accent);color:var(--on);border-color:var(--accent)}
 .msg{color:var(--neg);min-height:1.4em;margin:10px 0 0}
+.ok{color:var(--pos)}
 .acct{font-size:.95rem;color:var(--mute);margin:0}
 .bal{font-size:2.4rem;font-weight:700;letter-spacing:-.02em;font-variant-numeric:tabular-nums;margin:2px 0}
 .sub{color:var(--mute);font-size:.9rem;margin:0}
@@ -35,6 +45,19 @@ button.quiet{background:none;color:var(--mute);width:auto;margin:0;padding:6px 8
 .amt.pos{color:var(--pos)}.amt.neg{color:var(--neg)}
 .pend{color:var(--mute);font-size:.8rem;display:block}
 .empty{color:var(--mute);padding:8px 0}
+.chore .row{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+.chore .t{font-weight:600;overflow-wrap:anywhere}
+.chore .pay{font-weight:700;font-variant-numeric:tabular-nums;color:var(--pos);white-space:nowrap}
+.chore .meta{color:var(--mute);font-size:.88rem;margin:4px 0 0}
+.chore .late{color:var(--neg)}
+.chore .note{color:var(--warn);font-size:.9rem;margin:6px 0 0}
+.instr{margin:8px 0 0;border:1px solid var(--line);border-radius:10px;background:var(--bg)}
+.instr summary{cursor:pointer;padding:9px 12px;font-weight:600;font-size:.92rem;color:var(--mute)}
+.instr div{padding:0 12px 12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.95rem}
+.days{display:flex;flex-wrap:wrap;gap:6px 14px;margin:6px 0 0}
+.days label{display:flex;align-items:center;margin:0;color:var(--ink);font-size:.95rem}
+.two{display:flex;gap:10px}.two>div{flex:1}
+.badge{display:inline-block;font-size:.75rem;font-weight:600;border-radius:99px;padding:2px 9px;border:1px solid var(--line);color:var(--mute);margin-left:6px;vertical-align:middle}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:no-preference){button{transition:opacity .15s}button:active{opacity:.8}}
 </style>
@@ -58,12 +81,73 @@ button.quiet{background:none;color:var(--mute);width:auto;margin:0;padding:6px 8
       <h1 id="hello"></h1>
       <button class="quiet" id="logout" type="button">Sign out</button>
     </div>
-    <div id="pickerWrap" hidden>
-      <label for="picker">Viewing</label>
-      <select id="picker"></select>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tabChores" aria-selected="true">Chores</button>
+      <button type="button" role="tab" id="tabBank" aria-selected="false">Bank</button>
     </div>
-    <p class="msg" id="appMsg" role="alert"></p>
-    <div id="accounts"></div>
+
+    <div id="viewChores">
+      <p class="msg" id="choreMsg" role="alert"></p>
+      <form class="card" id="choreForm" hidden>
+        <strong>New chore</strong>
+        <label for="cTitle">Chore</label>
+        <input id="cTitle" maxlength="80" required>
+        <label for="cDetails">Instructions (optional)</label>
+        <textarea id="cDetails" maxlength="1500" rows="6" placeholder="Step by step, one per line. For example:&#10;1. Load the dishwasher&#10;2. Wipe the counters&#10;3. Take photos if you want me to check"></textarea>
+        <label for="cAmount">Pay ($)</label>
+        <input id="cAmount" type="number" inputmode="decimal" min="0" max="500" step="0.01" required>
+        <label for="cWho">Who can take it</label>
+        <select id="cWho"><option value="">Either child (first to tap)</option></select>
+        <label for="cRepeat">How often</label>
+        <select id="cRepeat">
+          <option value="once">Just once</option>
+          <option value="daily">Every day</option>
+          <option value="weekdays">Weekdays (Mon to Fri)</option>
+          <option value="pick">Pick days of the week</option>
+        </select>
+        <div id="onceBox">
+          <label for="cDue">Due</label>
+          <input id="cDue" type="datetime-local">
+        </div>
+        <div id="repeatBox" hidden>
+          <div id="daysBox" class="days" hidden>
+            <label><input type="checkbox" name="day" value="0">Sun</label>
+            <label><input type="checkbox" name="day" value="1">Mon</label>
+            <label><input type="checkbox" name="day" value="2">Tue</label>
+            <label><input type="checkbox" name="day" value="3">Wed</label>
+            <label><input type="checkbox" name="day" value="4">Thu</label>
+            <label><input type="checkbox" name="day" value="5">Fri</label>
+            <label><input type="checkbox" name="day" value="6">Sat</label>
+          </div>
+          <div class="two">
+            <div><label for="cPost">Appears at</label><input id="cPost" type="time" value="07:00"></div>
+            <div><label for="cDueTime">Due by</label><input id="cDueTime" type="time" value="18:00"></div>
+          </div>
+          <p class="sub">It shows up on the list the first time anyone opens the app after that time, and expires if nobody takes it by the due time.</p>
+        </div>
+        <button type="submit" id="choreSubmit">Post chore</button>
+      </form>
+      <form class="card" id="selfForm" hidden>
+        <strong>I did something extra</strong>
+        <p class="sub">Tell a parent what you did. They will check it and decide the pay.</p>
+        <label for="sTitle">What did you do?</label>
+        <input id="sTitle" maxlength="80" required>
+        <label for="sDetails">More details (optional)</label>
+        <textarea id="sDetails" maxlength="1500" rows="3"></textarea>
+        <button type="submit">Send to parent</button>
+      </form>
+      <div id="chores"></div>
+      <div id="recurring"></div>
+    </div>
+
+    <div id="viewBank" hidden>
+      <div id="pickerWrap" hidden>
+        <label for="picker">Viewing</label>
+        <select id="picker"></select>
+      </div>
+      <p class="msg" id="appMsg" role="alert"></p>
+      <div id="accounts"></div>
+    </div>
   </section>
 </main>
 <script src="/app.js"></script>

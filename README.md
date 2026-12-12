@@ -1,24 +1,59 @@
-# Family Bank (read-only, Plaid)
+# Family Bank (read-only bank view + chore list)
 
-Shows each person's own Arvest account balance and transactions. Parents can switch between family members. Nothing here can move money.
+Shows each person's own Arvest account balance and transactions, plus a chore list. Parents can switch between family members. Nothing here can move money: when a chore is approved, a parent sends the payment in the Arvest app and taps Paid.
 
 ## Setup (on a computer with Node 20.6+)
 
-1. `npm install`
+1. `npm install`  (this now also installs `pg`, the database driver, so run it again after updating)
 2. `npm run init` creates `.env`. Open it and paste your Plaid **client ID** and **Production secret** after the = signs.
 3. `npm run link` then open http://localhost:8080 and connect Arvest. **Do this once only**; each link uses one of your 10 free Plaid connections, and removing one does not free the slot. The access token is saved into `.env` automatically.
 4. `npm run accounts` lists every account with its id. Note which id belongs to whom.
 5. Add people (you'll be asked for a passcode, 6+ characters):
-   - `npm run adduser -- dad parent ACCOUNT_ID`
+   - `npm run adduser -- dad parent`
    - `npm run adduser -- emma child ACCOUNT_ID`
    - `npm run adduser -- sam child ACCOUNT_ID`
 6. `npm start`, then open http://localhost:3000
 
+## Chores (needs a free database)
+
+Chores are saved in a Postgres database so they survive restarts. Neon has a free one.
+
+1. Make a free account at neon.com, create a project, and copy its **connection string** (starts with `postgresql://`).
+2. Add it as `DATABASE_URL` (a line in `.env` locally, an environment variable on Render). Treat it like a password.
+3. Restart the app. The chore table is created automatically the first time it is used.
+
+Without `DATABASE_URL` the bank view still works and the Chores tab says chores are not set up.
+
+How chores work:
+- A parent posts a chore with a name, pay, due date and time, optional step-by-step instructions (up to 1500 characters, line breaks kept), for either child or only one.
+- Instructions show on the chore card under an Instructions bar; on a child's own claimed chores it starts open.
+- A child taps **Take it**. The first tap wins. Each child can hold 3 at once (change with `MAX_ACTIVE_CHORES`).
+- A child taps **Mark done**. The parent sees it under "Waiting for your review" and can **Approve** or **Send back** with a note.
+- Approved chores show "Send $X to NAME in the Arvest app, then tap Paid." Tapping **Mark paid** closes it out.
+- Open chores that pass their due time expire the next time anyone opens the app. Parents can **Repost** them from the Recent list.
+- Claimed chores past their due time show as overdue; the parent can approve, release, or cancel them.
+
+Repeating chores:
+- In the parent's form, change **How often** to Every day, Weekdays, or Pick days, then set when it **appears** and when it is **due by** (same day).
+- There is no timer on Render's free plan. Instead, the day's copy is added the first time anyone opens the app after the appear time. A day can only ever get one copy, and nothing is added after the due time has passed.
+- If nobody opens the app for a few days, nothing piles up: only today's copy is posted.
+- Repeating chores are listed at the bottom of the parent's Chores tab, where they can be paused, resumed, or deleted. Deleting cancels copies nobody has taken yet.
+- Times use `America/Chicago`. Set `TIMEZONE` (for example `America/New_York`) to change it.
+
+Chores a child did on their own:
+- A child fills in **I did something extra** (what they did, optional details). It goes straight to the parent's review list. The child cannot set a price.
+- The parent enters the pay and taps **Approve** (it then follows the normal pay-in-Arvest steps), enters **0** to approve with no payment, or taps **Decline** with an optional note the child can see.
+- A child can have 5 reports waiting at once (change with `MAX_PENDING_REPORTS`).
+- The chore screen refreshes every 30 seconds while open.
+
+Not built yet: push notifications, transaction notes.
+
 ## Safety
 - `.env` holds your bank access. Never share it, commit it, or paste it anywhere.
 - Children only ever receive their own account's data. Parents can view anyone's.
+- Only parents can post, approve, pay, release, or cancel chores. Only children can claim or finish them, and only their own.
 - Balances are cached 5 minutes and nothing bank-related is stored in the phone's cache.
-- 5 wrong passcodes locks that name for 15 minutes.
+- 5 wrong passcodes locks that name for 15 minutes (the count resets if the server restarts).
 - If Arvest does not provide transactions to Plaid, the app still shows balances and says transactions are unavailable.
 
 ## Putting it on phones
@@ -26,4 +61,5 @@ Host it over HTTPS (set `NODE_ENV=production`), then on each phone open the addr
 - Android (Chrome): menu > Add to Home screen / Install app.
 - iPhone (Safari): Share > Add to Home Screen.
 On a host with no saved disk (Render free), set these as host secrets instead of `.env`:
-`PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV`, `PLAID_ACCESS_TOKEN`, `SESSION_SECRET`, and `USERS_JSON` (the contents of `data/users.json` on one line).
+`PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV`, `PLAID_ACCESS_TOKEN`, `SESSION_SECRET`, `DATABASE_URL`, and `USERS_JSON` (the contents of `data/users.json` on one line).
+After uploading the new files to GitHub, Render redeploys on its own and installs `pg` during the build.

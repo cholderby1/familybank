@@ -139,7 +139,7 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
   next();
 });
-app.use(express.json({ limit: '2kb' }));
+app.use(express.json({ limit: '8kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.post('/api/login', (req, res) => {
@@ -161,7 +161,8 @@ app.post('/api/logout', (req, res) => {
 
 app.get('/api/me', auth, (req, res) => {
   const people = req.user.role === 'parent' ? loadUsers().filter((u) => (u.accounts || []).length).map((u) => u.name) : [];
-  res.json({ name: req.user.name, role: req.user.role, people });
+  const kids = req.user.role === 'parent' ? loadUsers().filter((u) => u.role === 'child').map((u) => u.name) : [];
+  res.json({ name: req.user.name, role: req.user.role, people, kids });
 });
 
 app.get('/api/accounts', auth, async (req, res) => {
@@ -181,5 +182,7 @@ app.get('/api/accounts', auth, async (req, res) => {
     res.status(502).json({ error: 'bank' });
   }
 });
+
+require('./chores')(app, { auth, loadUsers });
 
 app.listen(PORT, () => console.log('Family bank viewer on port ' + PORT));
