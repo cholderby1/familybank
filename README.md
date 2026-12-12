@@ -48,6 +48,10 @@ Chores a child did on their own:
 
 Not built yet: push notifications, transaction notes.
 
+## Colors
+
+Everyone can tap **Colors** at the top to pick an app color (8 choices) and Light, Dark or Auto. It is saved in the database under their name, so it follows them to any phone. When a parent views a child on the Bank tab, the app shows that child's colors. Money in and out stay green and red whatever color is picked. Signing out puts the phone back to blue. Needs `DATABASE_URL`.
+
 ## Notifications (optional, free)
 
 Parents get a buzz when a child finishes a chore or reports one. Children get a buzz for new chores, for approval, when a chore is sent back, and when they are paid. Messages are one short sentence. No bank numbers are ever sent.
