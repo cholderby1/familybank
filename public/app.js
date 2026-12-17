@@ -234,18 +234,28 @@ const ERRORS = {
   nodb: 'Chores are not set up yet (no database connected).',
   db: 'The chore database is not reachable right now. Try again in a minute.',
   pending: 'You already have several waiting for a parent to check. Wait until they are looked at.',
+  locked: 'That chore is already paid or closed, so it cannot be changed.',
 };
 
+// The value a datetime-local box wants, in this phone's own time.
+function localInput(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 function setDefaultDue() {
   const d = new Date(Date.now() + 86400e3);
   d.setHours(17, 0, 0, 0);
-  const p = (n) => String(n).padStart(2, '0');
-  $('#cDue').value = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  $('#cDue').value = localInput(d);
 }
 
 let lastChores = [];
 let lastRecurring = [];
 let limit = 3;
+// A parent can have one chore open for editing ('c' + id, or 't' + id for a repeating chore),
+// or one chore open to mark done for a child. While either is open the list is not redrawn
+// by the 30-second refresh, so nothing typed is lost.
+let editing = null;
+let completing = null;
 
 async function loadChores(quiet) {
   const msg = $('#choreMsg');
@@ -266,6 +276,7 @@ async function loadChores(quiet) {
   // Do not redraw the list under someone who is typing in it (the pay box on a review card).
   const typing = document.activeElement;
   if (quiet && typing && typing.tagName === 'INPUT' && $('#chores').contains(typing)) return;
+  if (quiet && (editing || completing)) return;
   if (me.role === 'parent') {
     try {
       const rr = await api('/api/chores/recurring');
@@ -330,13 +341,177 @@ function section(box, title, list, decorate, short) {
   list.forEach((c) => { const card = choreCard(c); decorate && decorate(card, c); box.append(card); });
 }
 
+/* ---------------- Parent: edit a chore, or mark it done for a child ---------------- */
+let shownEdit = false, shownComplete = false;
+
+// Wraps a section's buttons. While a card is being edited or marked done, it shows that form instead.
+function parentTools(decorate, { edit, complete }) {
+  return (card, c) => {
+    if (edit && editing === 'c' + c.id) { shownEdit = true; card.append(choreEditForm(c)); return; }
+    if (complete && completing === c.id) { shownComplete = true; card.append(completeForm(c)); return; }
+    if (decorate) decorate(card, c);
+    if (complete) card.append(actionBtn('Mark done', 'alt', () => openTool(null, c.id)));
+    if (edit) card.append(actionBtn('Edit', 'alt', () => openTool('c' + c.id, null)));
+  };
+}
+function openTool(edit, complete) {
+  editing = edit; completing = complete;
+  $('#choreMsg').textContent = '';
+  renderChores();
+  const f = $('#chores .toolForm, #recurring .toolForm');
+  if (f) { f.scrollIntoView({ behavior: motion(), block: 'nearest' }); const first = f.querySelector('input,select,textarea'); if (first) first.focus({ preventScroll: true }); }
+}
+function closeTool() {
+  editing = null; completing = null;
+  if (document.activeElement && $('#viewChores').contains(document.activeElement)) document.activeElement.blur(); // else the refresh waits for typing to stop
+  loadChores(true);
+}
+
+function field(form, id, label, input) {
+  const lab = el('label', null, label);
+  lab.htmlFor = id; input.id = id;
+  form.append(lab, input);
+  return input;
+}
+function textBox(value, max) {
+  const i = document.createElement('input');
+  i.maxLength = max; i.required = true; i.value = value || '';
+  return i;
+}
+function payBox(centsValue) {
+  const i = document.createElement('input');
+  i.type = 'number'; i.inputMode = 'decimal'; i.min = '0'; i.max = '500'; i.step = '0.01'; i.required = true;
+  i.value = (centsValue / 100).toFixed(2);
+  return i;
+}
+function notesBox(value) {
+  const t = document.createElement('textarea');
+  t.maxLength = 1500; t.rows = 4; t.value = value || '';
+  return t;
+}
+function kidPicker(value, firstLabel) {
+  const s = document.createElement('select');
+  s.append(new Option(firstLabel, ''));
+  (me.kids || []).forEach((k) => s.append(new Option(cap(k), k)));
+  s.value = value || '';
+  return s;
+}
+function formButtons(form, saveLabel) {
+  const save = el('button', 'small', saveLabel); save.type = 'submit';
+  const cancel = el('button', 'small alt', 'Cancel'); cancel.type = 'button';
+  cancel.addEventListener('click', closeTool);
+  form.append(save, cancel);
+  return save;
+}
+async function sendTool(form, save, url, body) {
+  const msg = $('#choreMsg');
+  save.disabled = true;
+  try {
+    const r = await post(url, body);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      msg.textContent = j.message || ERRORS[j.error] || 'That did not work. Try again.';
+      save.disabled = false;
+      if (r.status === 409 || r.status === 404) closeTool(); // it changed underneath us; show the fresh list
+      return;
+    }
+    msg.textContent = '';
+  } catch (e) { if (e.message !== 'auth') msg.textContent = 'Could not reach the server.'; save.disabled = false; return; }
+  closeTool();
+}
+
+function choreEditForm(c) {
+  const form = el('form', 'toolForm');
+  const k = 'e' + c.id;
+  const self = c.kind === 'self';
+  form.append(el('strong', null, 'Edit this chore'));
+  const title = field(form, k + 'Title', self ? 'What they did' : 'Chore', textBox(c.title, 80));
+  const details = field(form, k + 'Details', 'Instructions (optional)', notesBox(c.details));
+  const pay = self && c.status === 'done' ? null : field(form, k + 'Amount', 'Pay ($)', payBox(c.amountCents));
+  const who = !self && c.status === 'open' ? field(form, k + 'Who', 'Who can take it', kidPicker(c.assignedTo, 'Either child (first to tap)')) : null;
+  let due = null;
+  if (!self) { due = field(form, k + 'Due', 'Due', document.createElement('input')); due.type = 'datetime-local'; due.required = true; due.value = localInput(new Date(c.dueAt)); }
+  if (self && c.status === 'done') form.append(el('p', 'sub', 'You set the pay when you approve it.'));
+  if (c.repeats) form.append(el('p', 'sub', 'This changes only today\'s copy. To change future days, edit it under Repeating chores.'));
+  if (c.claimedBy && c.status !== 'open') form.append(el('p', 'sub', cap(c.claimedBy) + ' will get a notice that it changed.'));
+  const save = formButtons(form, 'Save changes');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const body = { title: title.value, details: details.value };
+    if (pay) body.amount = pay.value;
+    if (who) body.assignedTo = who.value || null;
+    if (due) {
+      const d = new Date(due.value);
+      if (isNaN(d)) { $('#choreMsg').textContent = 'Pick a due date and time.'; return; }
+      body.dueAt = d.toISOString();
+    }
+    sendTool(form, save, `/api/chores/${c.id}/edit`, body);
+  });
+  return form;
+}
+
+function completeForm(c) {
+  const form = el('form', 'toolForm');
+  const k = 'm' + c.id;
+  const pick = c.claimedBy || c.assignedTo || ((me.kids || []).length === 1 ? me.kids[0] : '');
+  form.append(el('strong', null, 'Mark done for a child'));
+  const who = field(form, k + 'Who', 'Who did it?', kidPicker(pick, 'Pick a child'));
+  who.required = true;
+  form.append(el('p', 'sub', c.amountCents
+    ? 'This approves it right away, with nothing for them to tap. It then waits under Pay with the others until you mark it paid.'
+    : 'This approves it right away, with nothing for them to tap. It has no pay, so it closes.'));
+  const save = formButtons(form, 'Mark done and approve');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!who.value) { $('#choreMsg').textContent = 'Pick which child did it.'; who.focus(); return; }
+    sendTool(form, save, `/api/chores/${c.id}/complete`, { child: who.value });
+  });
+  return form;
+}
+
+function templateEditForm(t) {
+  const form = el('form', 'toolForm');
+  const k = 'r' + t.id;
+  form.append(el('strong', null, 'Edit this repeating chore'));
+  const title = field(form, k + 'Title', 'Chore', textBox(t.title, 80));
+  const details = field(form, k + 'Details', 'Instructions (optional)', notesBox(t.details));
+  const pay = field(form, k + 'Amount', 'Pay ($)', payBox(t.amountCents));
+  const who = field(form, k + 'Who', 'Who can take it', kidPicker(t.assignedTo, 'Either child (first to tap)'));
+  const lab = el('label', null, 'Days'); form.append(lab);
+  const days = el('div', 'days'); days.setAttribute('role', 'group'); days.setAttribute('aria-label', 'Days');
+  const boxes = DAY.map((name, n) => {
+    const l = el('label'); const x = document.createElement('input');
+    x.type = 'checkbox'; x.value = String(n); x.checked = t.days.includes(n);
+    l.append(x, name); days.append(l);
+    return x;
+  });
+  form.append(days);
+  const two = el('div', 'two'), a = el('div'), b = el('div');
+  two.append(a, b); form.append(two);
+  const postT = field(a, k + 'Post', 'Appears at', document.createElement('input')); postT.type = 'time'; postT.value = t.postTime; postT.required = true;
+  const dueT = field(b, k + 'Due', 'Due by', document.createElement('input')); dueT.type = 'time'; dueT.value = t.dueTime; dueT.required = true;
+  form.append(el('p', 'sub', 'Future days use these details. Today\'s copy changes too if nobody has taken it yet.'));
+  const save = formButtons(form, 'Save changes');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const picked = boxes.filter((x) => x.checked).map((x) => Number(x.value));
+    if (!picked.length) { $('#choreMsg').textContent = 'Pick at least one day.'; return; }
+    sendTool(form, save, `/api/chores/recurring/${t.id}/edit`, {
+      title: title.value, details: details.value, amount: pay.value, assignedTo: who.value || null,
+      days: picked, postTime: postT.value, dueTime: dueT.value,
+    });
+  });
+  return form;
+}
+
 function renderChores() {
   const box = $('#chores');
   box.replaceChildren();
   const by = (s) => lastChores.filter((c) => c.status === s);
+  shownEdit = false; shownComplete = false;
 
   if (me.role === 'parent') {
-    section(box, 'Waiting for your review', by('done'), (card, c) => {
+    section(box, 'Waiting for your review', by('done'), parentTools((card, c) => {
       if (c.kind === 'self') {
         card.append(el('p', 'meta', cap(c.claimedBy) + ' did this on their own. It was not on the list.'));
         const lab = el('label', null, 'Pay for this ($, enter 0 for none)');
@@ -362,15 +537,15 @@ function renderChores() {
         if (note === null) return;
         await doAction(c.id, 'return', { note });
       }));
-    }, 'To review');
+    }, { edit: true }), 'To review');
     // Approved chores, one group per child, with a total and a button to mark the whole group paid.
     const approved = by('approved');
     [...new Set(approved.map((c) => c.claimedBy))].forEach((kid) => {
       const group = approved.filter((c) => c.claimedBy === kid);
       const total = group.reduce((s, c) => s + (c.amountCents || 0), 0);
-      section(box, 'Pay ' + cap(kid) + ': ' + cents(total) + ' (' + group.length + (group.length === 1 ? ' chore)' : ' chores)'), group, (card, c) => {
+      section(box, 'Pay ' + cap(kid) + ': ' + cents(total) + ' (' + group.length + (group.length === 1 ? ' chore)' : ' chores)'), group, parentTools((card, c) => {
         card.append(actionBtn('Mark paid', 'alt', () => doAction(c.id, 'paid')));
-      }, 'Pay ' + cap(kid));
+      }, { edit: true }), 'Pay ' + cap(kid));
       box.append(el('p', 'meta', 'Send ' + cents(total) + ' to ' + cap(kid) + ' in the Arvest app, then tap below.'));
       box.append(actionBtn('Mark all paid (' + cents(total) + ')', '', async () => {
         if (!confirm('Mark ' + group.length + (group.length === 1 ? ' chore' : ' chores') + ' paid for ' + cap(kid) + ' (' + cents(total) + ')?')) return;
@@ -381,21 +556,24 @@ function renderChores() {
         await loadChores(true);
       }));
     });
-    section(box, 'In progress', by('claimed'), (card, c) => {
+    section(box, 'In progress', by('claimed'), parentTools((card, c) => {
       card.append(actionBtn('Release to list', 'alt', () => doAction(c.id, 'release')));
       card.append(actionBtn('Cancel', 'alt', () => doAction(c.id, 'cancel')));
-    }, 'In progress');
-    section(box, 'Open', by('open'), (card, c) => {
+    }, { edit: true, complete: true }), 'In progress');
+    section(box, 'Open', by('open'), parentTools((card, c) => {
       card.append(actionBtn('Cancel', 'alt', () => doAction(c.id, 'cancel')));
-    });
+    }, { edit: true, complete: true }));
     const old = lastChores.filter((c) => ['paid', 'expired', 'cancelled', 'declined'].includes(c.status));
     section(box, 'Recent (last 30 days)', old, (card, c) => {
-      card.append(el('p', 'meta', cap(c.status) + (c.claimedBy ? ' - ' + cap(c.claimedBy) : '')));
-      if (c.status === 'expired' || c.status === 'cancelled') card.append(actionBtn('Repost', 'alt', () => repost(c)));
-      card.append(actionBtn('Delete', 'alt', async () => {
-        if (!confirm('Remove "' + c.title + '" from the list?')) return;
-        await doAction(c.id, 'delete');
-      }));
+      const tools = parentTools((card2) => {
+        card2.append(el('p', 'meta', cap(c.status) + (c.claimedBy ? ' - ' + cap(c.claimedBy) : '')));
+        if (c.status === 'expired' || c.status === 'cancelled') card2.append(actionBtn('Repost', 'alt', () => repost(c)));
+        card2.append(actionBtn('Delete', 'alt', async () => {
+          if (!confirm('Remove "' + c.title + '" from the list?')) return;
+          await doAction(c.id, 'delete');
+        }));
+      }, { complete: c.status === 'expired' && c.kind !== 'self' }); // a child did an expired chore after all
+      tools(card, c);
     }, 'Recent');
     if (old.length) {
       const clr = actionBtn('Clear all finished (' + old.length + ')', 'alt', async () => {
@@ -427,6 +605,9 @@ function renderChores() {
     section(box, 'Not approved', by('declined'));
   }
   renderRecurring();
+  // A chore that was being edited or marked done may have changed or gone (paid, cancelled) meanwhile.
+  if (editing && !shownEdit) editing = null;
+  if (completing && !shownComplete) completing = null;
   if (!box.children.length) box.append(el('p', 'empty', me.role === 'parent' ? 'No chores yet. Post one above.' : 'No chores right now.'));
   buildJump();
 }
@@ -465,6 +646,8 @@ function renderRecurring() {
     card.append(row);
     card.append(el('p', 'meta', daysText(t.days) + ' - appears ' + clock(t.postTime) + ', due ' + clock(t.dueTime)));
     card.append(el('p', 'meta', t.assignedTo ? 'Only ' + cap(t.assignedTo) : 'Either child'));
+    if (editing === 't' + t.id) { shownEdit = true; card.append(templateEditForm(t)); box.append(card); return; }
+    card.append(actionBtn('Edit', 'alt', () => openTool('t' + t.id, null)));
     card.append(actionBtn(t.active ? 'Pause' : 'Resume', 'alt', () => doRecurring(t.id, 'pause', { active: !t.active })));
     card.append(actionBtn('Delete', 'alt', async () => {
       if (!confirm('Delete "' + t.title + '"? Copies already on the list that nobody has taken will be cancelled.')) return;
