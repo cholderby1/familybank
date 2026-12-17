@@ -30,6 +30,8 @@ How chores work:
 - A child taps **Take it**. The first tap wins. Each child can hold 3 at once (change with `MAX_ACTIVE_CHORES`).
 - A child taps **Mark done**. The parent sees it under "Waiting for your review" and can **Approve** or **Send back** with a note.
 - Approved chores show "Send $X to NAME in the Arvest app, then tap Paid." Tapping **Mark paid** closes it out.
+- Parents can tap **Edit** on any chore until it is paid, to change the name, instructions, pay or due time. Who it is for can only change while nobody has taken it. If a child has it, they get a notice that it changed. A repeating chore's copy changes only that day; tap **Edit** under Repeating chores to change future days (today's copy follows if nobody has taken it yet).
+- Parents can tap **Mark done** on an open, taken or expired chore, pick the child who did it, and it is approved right away with nothing for the child to tap. It is not marked paid: it waits under Pay with the others.
 - Open chores that pass their due time expire the next time anyone opens the app. Parents can **Repost** them from the Recent list.
 - Claimed chores past their due time show as overdue; the parent can approve, release, or cancel them.
 

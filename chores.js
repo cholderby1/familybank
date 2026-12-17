@@ -125,26 +125,53 @@ module.exports = function mount(app, { auth, loadUsers }) {
     res.json({ recurring: x.rows.map(mapTemplate), timezone: TZ });
   }));
 
-  r.post('/recurring', needParent, wrap(async (req, res) => {
-    const b = req.body || {};
+  // Read and check a repeating chore from the form. Used when adding one and when editing one.
+  const readTemplate = (b) => {
     const title = String(b.title || '').trim();
     const details = String(b.details || '').trim();
     const cents = parseCents(b.amount);
     const to = b.assignedTo ? String(b.assignedTo) : null;
     const days = Array.isArray(b.days) ? [...new Set(b.days.map(Number))].filter((n) => Number.isInteger(n) && n >= 0 && n <= 6).sort() : [];
     const post = String(b.postTime || ''), due = String(b.dueTime || '');
-    if (!title || title.length > 80) return bad(res, 'Give the chore a name (80 characters max).');
-    if (details.length > 1500) return bad(res, 'Instructions are too long (1500 characters max).');
-    if (cents === null) return bad(res, 'Pay must be between $0 and $500.');
-    if (to && !kidNames().includes(to)) return bad(res, 'That child does not exist.');
-    if (!days.length) return bad(res, 'Pick at least one day.');
-    if (!TIME.test(post) || !TIME.test(due)) return bad(res, 'Pick a post time and a due time.');
-    if (due <= post) return bad(res, 'The due time must be later than the post time, on the same day.');
+    if (!title || title.length > 80) return { error: 'Give the chore a name (80 characters max).' };
+    if (details.length > 1500) return { error: 'Instructions are too long (1500 characters max).' };
+    if (cents === null) return { error: 'Pay must be between $0 and $500.' };
+    if (to && !kidNames().includes(to)) return { error: 'That child does not exist.' };
+    if (!days.length) return { error: 'Pick at least one day.' };
+    if (!TIME.test(post) || !TIME.test(due)) return { error: 'Pick a post time and a due time.' };
+    if (due <= post) return { error: 'The due time must be later than the post time, on the same day.' };
+    return { title, details, cents, to, days, post, due };
+  };
+
+  r.post('/recurring', needParent, wrap(async (req, res) => {
+    const v = readTemplate(req.body || {});
+    if (v.error) return bad(res, v.error);
     const x = await pool.query(
       `INSERT INTO chore_templates (title, details, amount_cents, assigned_to, days, post_time, due_time, created_by)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [title, details, cents, to, days, post, due, req.user.name]);
+      [v.title, v.details, v.cents, v.to, v.days, v.post, v.due, req.user.name]);
     await pool.query(GENERATE, [TZ]);
+    res.json({ recurring: mapTemplate(x.rows[0]) });
+  }));
+
+  // Edit a repeating chore. Future copies use the new details. Today's copy changes too,
+  // but only while nobody has taken it, so a child's chore never changes under them.
+  r.post('/recurring/:id/edit', needParent, wrap(async (req, res) => {
+    const id = idOf(req);
+    if (!id) return res.status(404).json({ error: 'nochore' });
+    const v = readTemplate(req.body || {});
+    if (v.error) return bad(res, v.error);
+    const x = await pool.query(
+      `UPDATE chore_templates SET title=$2, details=$3, amount_cents=$4, assigned_to=$5, days=$6, post_time=$7, due_time=$8
+       WHERE id=$1 RETURNING *`,
+      [id, v.title, v.details, v.cents, v.to, v.days, v.post, v.due]);
+    if (!x.rowCount) return res.status(404).json({ error: 'nochore' });
+    await pool.query(
+      `UPDATE chores SET title=$2, details=$3, amount_cents=$4, assigned_to=$5,
+         due_at = ((occurrence + $6::time) AT TIME ZONE $7)
+       WHERE template_id=$1 AND status='open' AND NOT hidden`,
+      [id, v.title, v.details, v.cents, v.to, v.due, TZ]);
+    if (x.rows[0].active) await pool.query(GENERATE, [TZ]);
     res.json({ recurring: mapTemplate(x.rows[0]) });
   }));
 
@@ -223,6 +250,80 @@ module.exports = function mount(app, { auth, loadUsers }) {
     const x = await pool.query(
       "UPDATE chores SET hidden=true WHERE NOT hidden AND status IN ('paid','expired','cancelled','declined')");
     res.json({ cleared: x.rowCount });
+  }));
+
+  // ---- Edit a chore after posting it (parents) ----
+  // Works until the chore is paid. Who it is for can only change while nobody has taken it.
+  // A chore a child reported on their own keeps its report time, and its pay is set when it is approved.
+  r.post('/:id/edit', needParent, wrap(async (req, res) => {
+    const id = idOf(req);
+    if (!id) return res.status(404).json({ error: 'nochore' });
+    const cur = (await pool.query('SELECT * FROM chores WHERE id=$1 AND NOT hidden', [id])).rows[0];
+    if (!cur) return res.status(404).json({ error: 'nochore' });
+    if (!['open', 'claimed', 'done', 'approved'].includes(cur.status)) return res.status(409).json({ error: 'locked' });
+    const b = req.body || {};
+    const self = cur.kind === 'self';
+    const title = String(b.title || '').trim();
+    const details = String(b.details || '').trim();
+    if (!title || title.length > 80) return bad(res, 'Give the chore a name (80 characters max).');
+    if (details.length > 1500) return bad(res, 'Instructions are too long (1500 characters max).');
+    let cents = cur.amount_cents;
+    if (!(self && cur.status === 'done')) {
+      cents = parseCents(b.amount);
+      if (cents === null) return bad(res, 'Pay must be between $0 and $500.');
+    }
+    let to = cur.assigned_to, due = new Date(cur.due_at);
+    if (!self) {
+      if (cur.status === 'open') {
+        to = b.assignedTo ? String(b.assignedTo) : null;
+        if (to && !kidNames().includes(to)) return bad(res, 'That child does not exist.');
+      }
+      due = new Date(b.dueAt);
+      if (isNaN(due)) return bad(res, 'Pick a due date and time.');
+      if (cur.status === 'open' && !(due > new Date())) return bad(res, 'Pick a due time in the future.');
+    }
+    // The status must still be the one checked above, so an edit never races a child or another parent.
+    // An approved chore edited down to $0 is closed with no payment, the same as approving at $0.
+    const x = await pool.query(
+      `UPDATE chores SET title=$2, details=$3, amount_cents=$4, assigned_to=$5, due_at=$6,
+         status = CASE WHEN status='approved' AND $4 = 0 THEN 'paid' ELSE status END,
+         paid_at = CASE WHEN status='approved' AND $4 = 0 THEN now() ELSE paid_at END
+       WHERE id=$1 AND status=$7 AND NOT hidden RETURNING *`,
+      [id, title, details, cents, to, due.toISOString(), cur.status]);
+    if (!x.rowCount) return res.status(409).json({ error: 'state' });
+    const c = x.rows[0];
+    const changed = c.title !== cur.title || c.details !== cur.details || c.amount_cents !== cur.amount_cents
+      || new Date(c.due_at).getTime() !== new Date(cur.due_at).getTime();
+    if (c.claimed_by && changed) push.notify([c.claimed_by], { title: 'Chore changed', body: c.title + ' - ' + usd(c.amount_cents), tag: 'edit' + c.id });
+    res.json({ chore: map(c) });
+  }));
+
+  // ---- Parent marks a chore done for a child and approves it in one step ----
+  // The child does not have to take it or tap anything. It is not paid: that stays a separate step.
+  // Works on open, taken, waiting and expired chores. The parent picks the child, which can be a
+  // different child from the one who took it.
+  r.post('/:id/complete', needParent, wrap(async (req, res) => {
+    const id = idOf(req);
+    if (!id) return res.status(404).json({ error: 'nochore' });
+    const child = String((req.body || {}).child || '');
+    if (!kidNames().includes(child)) return bad(res, 'Pick which child did it.');
+    const x = await pool.query(
+      `UPDATE chores SET
+         claimed_at = CASE WHEN claimed_by=$2 AND claimed_at IS NOT NULL THEN claimed_at ELSE now() END,
+         done_at = CASE WHEN claimed_by=$2 AND done_at IS NOT NULL THEN done_at ELSE now() END,
+         claimed_by = $2,
+         review_note = '',
+         approved_at = now(),
+         status = CASE WHEN amount_cents = 0 THEN 'paid' ELSE 'approved' END,
+         paid_at = CASE WHEN amount_cents = 0 THEN now() ELSE NULL END
+       WHERE id=$1 AND kind='posted' AND NOT hidden AND status IN ('open','claimed','done','expired') RETURNING *`,
+      [id, child]);
+    if (!x.rowCount) return res.status(409).json({ error: 'state' });
+    const a = x.rows[0];
+    push.notify([child], a.status === 'paid'
+      ? { title: 'Marked done', body: a.title + ' - thanks for the help', tag: 'ok' + a.id }
+      : { title: 'Marked done', body: a.title + ' - ' + usd(a.amount_cents) + ' is on the way', tag: 'ok' + a.id });
+    res.json({ chore: map(a) });
   }));
 
   // ---- Claim: one statement decides the winner, so two kids cannot both get it. ----
