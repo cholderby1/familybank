@@ -128,6 +128,7 @@ function showLogin() {
   show('#colorsBox', false); $('#colorsBtn').setAttribute('aria-expanded', 'false');
   clearInterval(pollTimer);
   show('#app', false); show('#login', true);
+  $('#toTop').hidden = true;
 }
 
 async function start() {
@@ -169,6 +170,7 @@ function setTab(t) {
   $('#tabBank').setAttribute('aria-selected', String(t === 'bank'));
   show('#viewChores', t === 'chores');
   show('#viewBank', t === 'bank');
+  buildJump();
   if (me.role === 'parent') { if (t === 'bank') showThemeFor($('#picker').value); else applyTheme(myTheme); }
   if (t === 'chores') loadChores(); else loadBank();
 }
@@ -188,12 +190,14 @@ async function loadBank() {
     if (e.message === 'auth') return;
     box.replaceChildren();
     $('#appMsg').textContent = 'Could not reach the bank right now. Try again in a few minutes.';
+    buildJump();
     return;
   }
   box.replaceChildren();
   if (!data.accounts.length) box.append(el('p', 'empty', 'No account is linked to this person yet.'));
   data.accounts.forEach((a) => {
     const card = el('div', 'card');
+    if (data.accounts.length > 1) card.dataset.jump = a.name;
     card.append(el('p', 'acct', a.name), el('p', 'bal', money(a.balance, a.currency)));
     if (a.available != null && a.available !== a.balance)
       card.append(el('p', 'sub', 'Available ' + money(a.available, a.currency)));
@@ -216,6 +220,7 @@ async function loadBank() {
     });
     box.append(card);
   });
+  buildJump();
 }
 
 /* ---------------- Chores ---------------- */
@@ -319,9 +324,9 @@ function choreCard(c) {
   return card;
 }
 
-function section(box, title, list, decorate) {
+function section(box, title, list, decorate, short) {
   if (!list.length) return;
-  box.append(el('h2', null, title));
+  box.append(jumpHeading(title, short, list.length));
   list.forEach((c) => { const card = choreCard(c); decorate && decorate(card, c); box.append(card); });
 }
 
@@ -357,7 +362,7 @@ function renderChores() {
         if (note === null) return;
         await doAction(c.id, 'return', { note });
       }));
-    });
+    }, 'To review');
     // Approved chores, one group per child, with a total and a button to mark the whole group paid.
     const approved = by('approved');
     [...new Set(approved.map((c) => c.claimedBy))].forEach((kid) => {
@@ -365,7 +370,7 @@ function renderChores() {
       const total = group.reduce((s, c) => s + (c.amountCents || 0), 0);
       section(box, 'Pay ' + cap(kid) + ': ' + cents(total) + ' (' + group.length + (group.length === 1 ? ' chore)' : ' chores)'), group, (card, c) => {
         card.append(actionBtn('Mark paid', 'alt', () => doAction(c.id, 'paid')));
-      });
+      }, 'Pay ' + cap(kid));
       box.append(el('p', 'meta', 'Send ' + cents(total) + ' to ' + cap(kid) + ' in the Arvest app, then tap below.'));
       box.append(actionBtn('Mark all paid (' + cents(total) + ')', '', async () => {
         if (!confirm('Mark ' + group.length + (group.length === 1 ? ' chore' : ' chores') + ' paid for ' + cap(kid) + ' (' + cents(total) + ')?')) return;
@@ -379,7 +384,7 @@ function renderChores() {
     section(box, 'In progress', by('claimed'), (card, c) => {
       card.append(actionBtn('Release to list', 'alt', () => doAction(c.id, 'release')));
       card.append(actionBtn('Cancel', 'alt', () => doAction(c.id, 'cancel')));
-    });
+    }, 'In progress');
     section(box, 'Open', by('open'), (card, c) => {
       card.append(actionBtn('Cancel', 'alt', () => doAction(c.id, 'cancel')));
     });
@@ -391,7 +396,7 @@ function renderChores() {
         if (!confirm('Remove "' + c.title + '" from the list?')) return;
         await doAction(c.id, 'delete');
       }));
-    });
+    }, 'Recent');
     if (old.length) {
       const clr = actionBtn('Clear all finished (' + old.length + ')', 'alt', async () => {
         if (!confirm('Remove all ' + old.length + ' finished chores from the list? Open and unpaid chores stay.')) return;
@@ -412,17 +417,18 @@ function renderChores() {
       });
       b.disabled = full;
       card.append(b);
-    });
+    }, 'Available');
     section(box, 'Mine', mine, (card, c) => {
       card.append(actionBtn('Mark done', '', () => doAction(c.id, 'done')));
     });
-    section(box, 'Waiting for a parent to check', by('done'));
-    section(box, 'Approved, waiting to be paid', by('approved'));
+    section(box, 'Waiting for a parent to check', by('done'), null, 'Waiting');
+    section(box, 'Approved, waiting to be paid', by('approved'), null, 'Approved');
     section(box, 'Paid', by('paid'));
     section(box, 'Not approved', by('declined'));
   }
   renderRecurring();
   if (!box.children.length) box.append(el('p', 'empty', me.role === 'parent' ? 'No chores yet. Post one above.' : 'No chores right now.'));
+  buildJump();
 }
 
 const DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -449,7 +455,7 @@ function renderRecurring() {
   const box = $('#recurring');
   box.replaceChildren();
   if (me.role !== 'parent' || !lastRecurring.length) return;
-  box.append(el('h2', null, 'Repeating chores'));
+  box.append(jumpHeading('Repeating chores', 'Repeating', lastRecurring.length));
   lastRecurring.forEach((t) => {
     const card = el('div', 'card chore');
     const row = el('div', 'row');
@@ -608,6 +614,60 @@ async function turnOffPush() {
   await sub.unsubscribe();
 }
 
+/* ---------------- Jump menu ---------------- */
+// A row of buttons under the tabs, one for each section on the tab you are on.
+// It stays at the top of the screen while you scroll; tapping one jumps to that section.
+const motion = () => (window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth');
+
+function jumpHeading(title, short, count) {
+  const h = el('h2', null, title);
+  h.dataset.jump = short || title;
+  if (count != null) h.dataset.count = String(count);
+  h.tabIndex = -1;
+  return h;
+}
+
+function buildJump() {
+  const nav = $('#jump');
+  const view = $(tab === 'bank' ? '#viewBank' : '#viewChores');
+  const seen = {};
+  const targets = me ? [...view.querySelectorAll('[data-jump]')].filter((t) => !t.closest('[hidden]')) : [];
+  targets.forEach((t) => {
+    if (t.id && !t.id.startsWith('j-')) return; // keep ids the page already uses, like choreForm
+    const slug = 'j-' + t.dataset.jump.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    seen[slug] = (seen[slug] || 0) + 1;
+    t.id = seen[slug] > 1 ? slug + '-' + seen[slug] : slug;
+  });
+  const key = tab + ':' + targets.map((t) => t.id + '=' + (t.dataset.count || '')).join(',');
+  nav.hidden = !targets.length;
+  if (nav.dataset.key === key) return; // same buttons as before (the list refreshes every 30 seconds)
+  nav.dataset.key = key;
+  nav.replaceChildren();
+  targets.forEach((t) => {
+    const b = el('button', null, t.dataset.jump);
+    b.type = 'button';
+    if (t.dataset.count) b.append(el('span', 'n', t.dataset.count));
+    const id = t.id;
+    b.addEventListener('click', () => {
+      const target = document.getElementById(id);
+      if (!target) return;
+      target.scrollIntoView({ behavior: motion(), block: 'start' });
+      if (target.tagName === 'H2') target.focus({ preventScroll: true });
+    });
+    nav.append(b);
+  });
+  nav.scrollLeft = 0;
+}
+
+function scrollToTop() { window.scrollTo({ top: 0, behavior: motion() }); }
+$('#toTop').addEventListener('click', scrollToTop);
+window.addEventListener('scroll', () => { $('#toTop').hidden = !me || window.scrollY < 600; }, { passive: true });
+
+// Sections scroll to just under the bar, however tall it is on this phone.
+const setNavHeight = () => document.documentElement.style.setProperty('--navh', $('#stick').offsetHeight + 'px');
+if ('ResizeObserver' in window) new ResizeObserver(setNavHeight).observe($('#stick'));
+else window.addEventListener('resize', setNavHeight);
+
 /* ---------------- Login and wiring ---------------- */
 $('#loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -620,8 +680,8 @@ $('#loginForm').addEventListener('submit', async (e) => {
   else $('#loginMsg').textContent = r.status === 429 ? 'Too many tries. Wait 15 minutes and try again.' : 'Name or passcode is wrong.';
 });
 $('#picker').addEventListener('change', () => { showThemeFor($('#picker').value); loadBank(); });
-$('#tabChores').addEventListener('click', () => setTab('chores'));
-$('#tabBank').addEventListener('click', () => setTab('bank'));
+$('#tabChores').addEventListener('click', () => (tab === 'chores' && window.scrollY > 0 ? scrollToTop() : setTab('chores')));
+$('#tabBank').addEventListener('click', () => (tab === 'bank' && window.scrollY > 0 ? scrollToTop() : setTab('bank')));
 $('#logout').addEventListener('click', async () => {
   // Stop sending this person's notifications to this phone, so the next person to sign in does not get them.
   try { const s = await currentSub(); if (s) { await post('/api/push/unsubscribe', { endpoint: s.endpoint }); await s.unsubscribe(); } } catch (e) { /* fine */ }

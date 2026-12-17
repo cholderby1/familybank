@@ -70,6 +70,15 @@ button:disabled{opacity:.55;cursor:default}
 .modes button{margin:0;flex:1;background:var(--bg);color:var(--ink);border:1px solid var(--line)}
 .modes button[aria-pressed=true]{background:var(--accent);color:var(--on);border-color:var(--accent)}
 .topbtns{display:flex;gap:4px}
+.stick{position:sticky;top:env(safe-area-inset-top,0px);z-index:5;background:var(--bg);margin:0 -16px 12px;padding:8px 16px;border-bottom:1px solid var(--line)}
+.stick .tabs{margin:0}
+.jump{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;padding:8px 2px 2px;margin:0 -2px}
+.jump::-webkit-scrollbar{display:none}
+.jump button{flex:none;width:auto;margin:0;padding:7px 12px;border-radius:99px;background:var(--card);color:var(--ink);border:1px solid var(--line);font-size:.88rem;white-space:nowrap}
+.jump .n{color:var(--mute);font-weight:500;margin-left:5px}
+[data-jump]{scroll-margin-top:calc(var(--navh,110px) + env(safe-area-inset-top,0px) + 10px)}
+h2[data-jump]:focus{outline:none}
+.totop{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom,0px));z-index:6;width:auto;margin:0;padding:11px 16px;border-radius:99px;box-shadow:0 4px 14px rgba(0,0,0,.25)}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:no-preference){button{transition:opacity .15s}button:active{opacity:.8}}
 </style>
@@ -108,9 +117,12 @@ button:disabled{opacity:.55;cursor:default}
       </div>
       <p class="sub" id="colorsMsg" role="status"></p>
     </div>
-    <div class="tabs" role="tablist">
-      <button type="button" role="tab" id="tabChores" aria-selected="true">Chores</button>
-      <button type="button" role="tab" id="tabBank" aria-selected="false">Bank</button>
+    <div class="stick" id="stick">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" id="tabChores" aria-selected="true">Chores</button>
+        <button type="button" role="tab" id="tabBank" aria-selected="false">Bank</button>
+      </div>
+      <nav class="jump" id="jump" aria-label="Jump to a section" hidden></nav>
     </div>
 
     <div id="viewChores">
@@ -121,7 +133,7 @@ button:disabled{opacity:.55;cursor:default}
         <button type="button" class="small" id="notifBtn">Turn on</button>
         <button type="button" class="small alt" id="notifTest" hidden>Send a test</button>
       </div>
-      <form class="card" id="choreForm" hidden>
+      <form class="card" id="choreForm" data-jump="New chore" hidden>
         <strong>New chore</strong>
         <label for="cTitle">Chore</label>
         <input id="cTitle" maxlength="80" required>
@@ -160,7 +172,7 @@ button:disabled{opacity:.55;cursor:default}
         </div>
         <button type="submit" id="choreSubmit">Post chore</button>
       </form>
-      <form class="card" id="selfForm" hidden>
+      <form class="card" id="selfForm" data-jump="Something extra" hidden>
         <strong>I did something extra</strong>
         <p class="sub">Tell a parent what you did. They will check it and decide the pay.</p>
         <label for="sTitle">What did you do?</label>
@@ -181,6 +193,7 @@ button:disabled{opacity:.55;cursor:default}
       <p class="msg" id="appMsg" role="alert"></p>
       <div id="accounts"></div>
     </div>
+    <button type="button" class="totop" id="toTop" hidden>&uarr; Top</button>
   </section>
 </main>
 <script src="/app.js"></script>
