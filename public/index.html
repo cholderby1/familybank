@@ -52,6 +52,9 @@ button:disabled{opacity:.55;cursor:default}
 .empty{color:var(--mute);padding:8px 0}
 .chore .row{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
 .chore .t{font-weight:600;overflow-wrap:anywhere}
+.chore .pay.owe{color:var(--neg)}
+.balance{font-size:1.8rem;font-weight:700;font-variant-numeric:tabular-nums;margin:2px 0}
+.balance.neg{color:var(--neg)}
 .chore .pay{font-weight:700;font-variant-numeric:tabular-nums;color:var(--pos);white-space:nowrap}
 .chore .meta{color:var(--mute);font-size:.88rem;margin:4px 0 0}
 .chore .late{color:var(--neg)}
@@ -173,6 +176,21 @@ h2[data-jump]:focus{outline:none}
           <p class="sub">It shows up on the list the first time anyone opens the app after that time, and expires if nobody takes it by the due time.</p>
         </div>
         <button type="submit" id="choreSubmit">Post chore</button>
+      </form>
+      <form class="card" id="chargeForm" data-jump="Cleanup charge" hidden>
+        <strong>Cleanup charge</strong>
+        <p class="sub">When a parent has to clean up after a child, the child pays that parent. It comes out of their next chore pay. If they owe more than they have earned, their chore balance goes below zero until they earn it back.</p>
+        <label for="gTitle">What had to be cleaned up?</label>
+        <input id="gTitle" maxlength="80" required placeholder="For example: cereal bowls left in the living room">
+        <label for="gChild">Who pays</label>
+        <select id="gChild" required></select>
+        <label for="gAmount">Amount ($)</label>
+        <input id="gAmount" type="number" inputmode="decimal" min="0.01" max="500" step="0.01" required>
+        <label for="gTo">Who gets paid</label>
+        <select id="gTo" required></select>
+        <label for="gDetails">Note (optional, they will see it)</label>
+        <textarea id="gDetails" maxlength="1500" rows="3"></textarea>
+        <button type="submit">Charge it</button>
       </form>
       <form class="card" id="selfForm" data-jump="Something extra" hidden>
         <strong>I did something extra</strong>
