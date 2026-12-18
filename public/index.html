@@ -65,6 +65,7 @@ button:disabled{opacity:.55;cursor:default}
 .days{display:flex;flex-wrap:wrap;gap:6px 14px;margin:6px 0 0}
 .days label{display:flex;align-items:center;margin:0;color:var(--ink);font-size:.95rem}
 .two{display:flex;gap:10px}.two>div{flex:1}
+label.check{display:flex;align-items:center;color:var(--ink);font-size:.95rem;margin:14px 0 0}
 .toolForm{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
 .toolForm .sub{margin-top:8px}
 .badge{display:inline-block;font-size:.75rem;font-weight:600;border-radius:99px;padding:2px 9px;border:1px solid var(--line);color:var(--mute);margin-left:6px;vertical-align:middle}
@@ -174,6 +175,20 @@ h2[data-jump]:focus{outline:none}
             <div><label for="cDueTime">Due by</label><input id="cDueTime" type="time" value="18:00"></div>
           </div>
           <p class="sub">It shows up on the list the first time anyone opens the app after that time, and expires if nobody takes it by the due time.</p>
+        </div>
+        <label class="check"><input type="checkbox" id="cHas2">Has a second part (like bringing the trash can back the next day)</label>
+        <div id="part2Box" hidden>
+          <label for="c2Title">Second part</label>
+          <input id="c2Title" maxlength="80" placeholder="For example: Bring the empty can back to the house">
+          <div id="p2Once">
+            <label for="c2Due">Second part due</label>
+            <input id="c2Due" type="datetime-local">
+          </div>
+          <div id="p2Repeat" class="two" hidden>
+            <div><label for="c2DueTime">Second part due by</label><input id="c2DueTime" type="time" value="18:00"></div>
+            <div><label for="c2Day">On</label><select id="c2Day"><option value="next">The next day</option><option value="same">The same day</option></select></div>
+          </div>
+          <p class="sub">They check off each part. It comes to you to check, and pays, only after both are done.</p>
         </div>
         <button type="submit" id="choreSubmit">Post chore</button>
       </form>

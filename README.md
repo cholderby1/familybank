@@ -35,6 +35,16 @@ How chores work:
 - Open chores that pass their due time expire the next time anyone opens the app. Parents can **Repost** them from the Recent list.
 - Claimed chores past their due time show as overdue; the parent can approve, release, or cancel them.
 
+Two-part chores (for example, take the trash out tonight and bring the empty can back tomorrow):
+- In the new chore form, tick **Has a second part**, name it, and pick when it is due (after part 1). For a repeating chore, pick a time and **The next day** or **The same day**.
+- The card shows both parts with their due times. The child taps **Part 1 done**, then later **Part 2 done**. Parents get a buzz after each.
+- It goes to **Waiting for your review** only after part 2, and it is approved and paid once, as one chore, so it pays only after both parts.
+- Once part 1 is done, the chore no longer counts toward the child's limit of chores at once, so they can take others while waiting to do part 2.
+- **Send back** keeps part 1 done, so the child redoes part 2. **Release to list** starts it over. **Mark done** checks off both parts and approves it.
+- **Edit** can add or remove the second part while the chore is open, or taken with part 1 not done yet. After that, the second part can still be renamed or moved, but not removed.
+- There is no reminder when part 2 comes due (there is no timer on the server). Part 2 shows as overdue in red on the child's card once its time passes.
+- The new columns are added automatically the first time the app opens after this update. Existing chores are unchanged and stay one-part.
+
 Repeating chores:
 - In the parent's form, change **How often** to Every day, Weekdays, or Pick days, then set when it **appears** and when it is **due by** (same day).
 - There is no timer on Render's free plan. Instead, the day's copy is added the first time anyone opens the app after the appear time. A day can only ever get one copy, and nothing is added after the due time has passed.

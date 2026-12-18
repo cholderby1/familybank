@@ -64,7 +64,18 @@ CREATE TABLE IF NOT EXISTS charges (
   hidden BOOLEAN NOT NULL DEFAULT false
 );
 ALTER TABLE charges ADD COLUMN IF NOT EXISTS clean_by TIMESTAMPTZ;
-ALTER TABLE charges ADD COLUMN IF NOT EXISTS cleaned_at TIMESTAMPTZ;`;
+ALTER TABLE charges ADD COLUMN IF NOT EXISTS cleaned_at TIMESTAMPTZ;
+ALTER TABLE chores ADD COLUMN IF NOT EXISTS part2_title TEXT;
+ALTER TABLE chores ADD COLUMN IF NOT EXISTS part2_due_at TIMESTAMPTZ;
+ALTER TABLE chores ADD COLUMN IF NOT EXISTS part1_done_at TIMESTAMPTZ;
+ALTER TABLE chore_templates ADD COLUMN IF NOT EXISTS part2_title TEXT;
+ALTER TABLE chore_templates ADD COLUMN IF NOT EXISTS part2_due_time TIME;
+ALTER TABLE chore_templates ADD COLUMN IF NOT EXISTS part2_next_day BOOLEAN NOT NULL DEFAULT false;`;
+// Two-part chores: a chore can have a second part with its own due time, for example
+// "Take the trash out" tonight and "Bring the can back" tomorrow. The child checks off part 1
+// (part1_done_at is set and the chore stays 'claimed'), then part 2, which sends it to 'done'
+// for a parent to approve. It is approved and paid once, as a whole, so it pays only after both.
+// due_at is part 1's due time. A chore with no part2_title is an ordinary one-part chore.
 let ready = null;
 const init = () => (ready ||= pool.query(SCHEMA).catch((e) => { ready = null; throw e; }));
 
@@ -74,6 +85,8 @@ const map = (r) => ({
   assignedTo: r.assigned_to, dueAt: r.due_at, status: r.status,
   claimedBy: r.claimed_by, doneAt: r.done_at, reviewNote: r.review_note,
   kind: r.kind, repeats: r.template_id != null,
+  part2: r.part2_title ? { title: r.part2_title, dueAt: r.part2_due_at } : null,
+  part1DoneAt: r.part1_done_at || null,
 });
 // A cleanup charge: a child pays a parent for a mess that parent cleaned up.
 // status: pending (cleanup timer running: the child can clean up to cancel it),
@@ -90,7 +103,23 @@ const OPEN_CHARGE = "status IN ('pending','cleaning','owed')";
 const mapTemplate = (r) => ({
   id: r.id, title: r.title, details: r.details, amountCents: r.amount_cents,
   assignedTo: r.assigned_to, days: r.days, postTime: hhmm(r.post_time), dueTime: hhmm(r.due_time), active: r.active,
+  part2: r.part2_title ? { title: r.part2_title, dueTime: hhmm(r.part2_due_time), nextDay: !!r.part2_next_day } : null,
 });
+// Read the optional second part of a chore from the form. Returns null for no second part.
+// One-time chores send { title, dueAt }; repeating chores send { title, dueTime, nextDay }.
+const readPart2 = (p, repeating) => {
+  if (!p || typeof p !== 'object') return { none: true };
+  const title = String(p.title || '').trim();
+  if (!title || title.length > 80) return { error: 'Give the second part a name (80 characters max).' };
+  if (repeating) {
+    const dueTime = String(p.dueTime || '');
+    if (!TIME.test(dueTime)) return { error: 'Pick a due time for the second part.' };
+    return { title, dueTime, nextDay: p.nextDay === true };
+  }
+  const dueAt = new Date(p.dueAt);
+  if (isNaN(dueAt)) return { error: 'Pick a due date and time for the second part.' };
+  return { title, dueAt };
+};
 const bad = (res, message) => res.status(400).json({ error: 'bad', message });
 const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
 const idOf = (req) => { const n = Number(req.params.id); return Number.isInteger(n) && n > 0 ? n : 0; };
@@ -113,9 +142,11 @@ const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 // Post today's copy of each repeating chore. Safe to run any time and from several
 // requests at once: the unique index means a day can only ever get one copy.
 const GENERATE = `
-INSERT INTO chores (title, details, amount_cents, assigned_to, due_at, created_by, template_id, occurrence)
+INSERT INTO chores (title, details, amount_cents, assigned_to, due_at, created_by, template_id, occurrence, part2_title, part2_due_at)
 SELECT t.title, t.details, t.amount_cents, t.assigned_to,
-       ((l.d + t.due_time) AT TIME ZONE $1), t.created_by, t.id, l.d
+       ((l.d + t.due_time) AT TIME ZONE $1), t.created_by, t.id, l.d,
+       t.part2_title,
+       CASE WHEN t.part2_title IS NOT NULL THEN (((l.d + CASE WHEN t.part2_next_day THEN 1 ELSE 0 END) + t.part2_due_time) AT TIME ZONE $1) END
 FROM chore_templates t
 CROSS JOIN LATERAL (SELECT (now() AT TIME ZONE $1)::date AS d, (now() AT TIME ZONE $1)::time AS tm) l
 WHERE t.active
@@ -182,16 +213,22 @@ module.exports = function mount(app, { auth, loadUsers }) {
     if (!days.length) return { error: 'Pick at least one day.' };
     if (!TIME.test(post) || !TIME.test(due)) return { error: 'Pick a post time and a due time.' };
     if (due <= post) return { error: 'The due time must be later than the post time, on the same day.' };
-    return { title, details, cents, to, days, post, due };
+    const p2 = readPart2(b.part2, true);
+    if (p2.error) return { error: p2.error };
+    const part2 = p2.none ? null : p2;
+    if (part2 && !part2.nextDay && part2.dueTime <= due) return { error: 'The second part must be due after the first part. Pick a later time, or the next day.' };
+    return { title, details, cents, to, days, post, due, part2 };
   };
+  const p2Params = (v) => [v.part2 ? v.part2.title : null, v.part2 ? v.part2.dueTime : null, !!(v.part2 && v.part2.nextDay)];
 
   r.post('/recurring', needParent, wrap(async (req, res) => {
     const v = readTemplate(req.body || {});
     if (v.error) return bad(res, v.error);
     const x = await pool.query(
-      `INSERT INTO chore_templates (title, details, amount_cents, assigned_to, days, post_time, due_time, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [v.title, v.details, v.cents, v.to, v.days, v.post, v.due, req.user.name]);
+      `INSERT INTO chore_templates (title, details, amount_cents, assigned_to, days, post_time, due_time, created_by,
+         part2_title, part2_due_time, part2_next_day)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [v.title, v.details, v.cents, v.to, v.days, v.post, v.due, req.user.name, ...p2Params(v)]);
     await pool.query(GENERATE, [TZ]);
     res.json({ recurring: mapTemplate(x.rows[0]) });
   }));
@@ -204,15 +241,19 @@ module.exports = function mount(app, { auth, loadUsers }) {
     const v = readTemplate(req.body || {});
     if (v.error) return bad(res, v.error);
     const x = await pool.query(
-      `UPDATE chore_templates SET title=$2, details=$3, amount_cents=$4, assigned_to=$5, days=$6, post_time=$7, due_time=$8
+      `UPDATE chore_templates SET title=$2, details=$3, amount_cents=$4, assigned_to=$5, days=$6, post_time=$7, due_time=$8,
+         part2_title=$9, part2_due_time=$10, part2_next_day=$11
        WHERE id=$1 RETURNING *`,
-      [id, v.title, v.details, v.cents, v.to, v.days, v.post, v.due]);
+      [id, v.title, v.details, v.cents, v.to, v.days, v.post, v.due, ...p2Params(v)]);
     if (!x.rowCount) return res.status(404).json({ error: 'nochore' });
     await pool.query(
       `UPDATE chores SET title=$2, details=$3, amount_cents=$4, assigned_to=$5,
-         due_at = ((occurrence + $6::time) AT TIME ZONE $7)
+         due_at = ((occurrence + $6::time) AT TIME ZONE $7),
+         part2_title = $8,
+         part2_due_at = CASE WHEN $8::text IS NOT NULL
+           THEN (((occurrence + CASE WHEN $10::boolean THEN 1 ELSE 0 END) + $9::time) AT TIME ZONE $7) END
        WHERE template_id=$1 AND status='open' AND NOT hidden`,
-      [id, v.title, v.details, v.cents, v.to, v.due, TZ]);
+      [id, v.title, v.details, v.cents, v.to, v.due, TZ, ...p2Params(v)]);
     if (x.rows[0].active) await pool.query(GENERATE, [TZ]);
     res.json({ recurring: mapTemplate(x.rows[0]) });
   }));
@@ -247,11 +288,15 @@ module.exports = function mount(app, { auth, loadUsers }) {
     if (cents === null) return bad(res, 'Pay must be between $0 and $500.');
     if (!(due > new Date())) return bad(res, 'Pick a due time in the future.');
     if (to && !kidNames().includes(to)) return bad(res, 'That child does not exist.');
+    const p2 = readPart2(b.part2, false);
+    if (p2.error) return bad(res, p2.error);
+    const part2 = p2.none ? null : p2;
+    if (part2 && !(part2.dueAt > due)) return bad(res, 'The second part must be due after the first part.');
     const x = await pool.query(
-      `INSERT INTO chores (title, details, amount_cents, assigned_to, due_at, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-      [title, details, cents, to, due.toISOString(), req.user.name]);
-    push.notify(to ? [to] : kidNames(), { title: 'New chore', body: title + ' - ' + usd(cents), tag: 'new' + x.rows[0].id });
+      `INSERT INTO chores (title, details, amount_cents, assigned_to, due_at, created_by, part2_title, part2_due_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [title, details, cents, to, due.toISOString(), req.user.name, part2 ? part2.title : null, part2 ? part2.dueAt.toISOString() : null]);
+    push.notify(to ? [to] : kidNames(), { title: 'New chore', body: title + (part2 ? ', then ' + part2.title : '') + ' - ' + usd(cents), tag: 'new' + x.rows[0].id });
     res.json({ chore: map(x.rows[0]) });
   }));
 
@@ -502,18 +547,35 @@ module.exports = function mount(app, { auth, loadUsers }) {
       if (isNaN(due)) return bad(res, 'Pick a due date and time.');
       if (cur.status === 'open' && !(due > new Date())) return bad(res, 'Pick a due time in the future.');
     }
+    // Second part. It can be added or removed while the chore is open, or taken with part 1 not done yet.
+    // After that, an existing second part can only be renamed or moved, and a chore without one stays without.
+    let p2Title = cur.part2_title, p2Due = cur.part2_due_at ? new Date(cur.part2_due_at) : null;
+    if (!self) {
+      const free = cur.status === 'open' || (cur.status === 'claimed' && !cur.part1_done_at);
+      const p2 = readPart2(b.part2, false);
+      if (p2.error) return bad(res, p2.error);
+      if (p2.none) {
+        if (cur.part2_title && !free) return bad(res, 'Part 1 is already done, so the second part can\'t be removed. Use Mark done instead.');
+        if (free) { p2Title = null; p2Due = null; }
+      } else if (cur.part2_title || free) {
+        if (!(p2.dueAt > due)) return bad(res, 'The second part must be due after the first part.');
+        p2Title = p2.title; p2Due = p2.dueAt;
+      }
+    }
     // The status must still be the one checked above, so an edit never races a child or another parent.
     // An approved chore edited down to $0 is closed with no payment, the same as approving at $0.
     const x = await pool.query(
       `UPDATE chores SET title=$2, details=$3, amount_cents=$4, assigned_to=$5, due_at=$6,
+         part2_title=$9, part2_due_at=$10,
          status = CASE WHEN status='approved' AND $4 = 0 THEN 'paid' ELSE status END,
          paid_at = CASE WHEN status='approved' AND $4 = 0 THEN now() ELSE paid_at END
-       WHERE id=$1 AND status=$7 AND NOT hidden RETURNING *`,
-      [id, title, details, cents, to, due.toISOString(), cur.status]);
+       WHERE id=$1 AND status=$7 AND (part1_done_at IS NULL) = $8 AND NOT hidden RETURNING *`,
+      [id, title, details, cents, to, due.toISOString(), cur.status, cur.part1_done_at == null, p2Title, p2Due ? p2Due.toISOString() : null]);
     if (!x.rowCount) return res.status(409).json({ error: 'state' });
     const c = x.rows[0];
+    const t = (d) => (d ? new Date(d).getTime() : null);
     const changed = c.title !== cur.title || c.details !== cur.details || c.amount_cents !== cur.amount_cents
-      || new Date(c.due_at).getTime() !== new Date(cur.due_at).getTime();
+      || t(c.due_at) !== t(cur.due_at) || c.part2_title !== cur.part2_title || t(c.part2_due_at) !== t(cur.part2_due_at);
     if (c.claimed_by && changed) push.notify([c.claimed_by], { title: 'Chore changed', body: c.title + ' - ' + usd(c.amount_cents), tag: 'edit' + c.id });
     res.json({ chore: map(c) });
   }));
@@ -531,6 +593,8 @@ module.exports = function mount(app, { auth, loadUsers }) {
       `UPDATE chores SET
          claimed_at = CASE WHEN claimed_by=$2 AND claimed_at IS NOT NULL THEN claimed_at ELSE now() END,
          done_at = CASE WHEN claimed_by=$2 AND done_at IS NOT NULL THEN done_at ELSE now() END,
+         part1_done_at = CASE WHEN part2_title IS NULL THEN part1_done_at
+           WHEN claimed_by=$2 AND part1_done_at IS NOT NULL THEN part1_done_at ELSE now() END,
          claimed_by = $2,
          review_note = '',
          approved_at = now(),
@@ -553,7 +617,7 @@ module.exports = function mount(app, { auth, loadUsers }) {
     const x = await pool.query(
       `UPDATE chores SET status='claimed', claimed_by=$2, claimed_at=now(), review_note=''
        WHERE id=$1 AND kind='posted' AND status='open' AND due_at > now() AND (assigned_to IS NULL OR assigned_to=$2)
-         AND (SELECT count(*) FROM chores WHERE claimed_by=$2 AND status='claimed') < $3
+         AND (SELECT count(*) FROM chores WHERE claimed_by=$2 AND status='claimed' AND part1_done_at IS NULL) < $3
        RETURNING *`, [id, me, LIMIT]);
     if (x.rowCount) return res.json({ chore: map(x.rows[0]) });
     const c = (await pool.query('SELECT status, assigned_to, due_at FROM chores WHERE id=$1 AND kind=\'posted\'', [id])).rows[0];
@@ -601,10 +665,26 @@ module.exports = function mount(app, { auth, loadUsers }) {
     }));
 
   const note = (req) => String((req.body || {}).note || '').slice(0, 200);
+  // Child finishes a chore. On a two-part chore the first tap checks off part 1 (it stays theirs, and no longer
+  // counts toward their limit), and the second tap finishes part 2 and sends it to a parent to check.
+  // The app says which part it is finishing (part: 1 or 2), so a double tap never checks off both.
   act('done', needChild,
-    "UPDATE chores SET status='done', done_at=now() WHERE id=$1 AND claimed_by=$2 AND status='claimed' AND kind='posted' RETURNING *",
-    (req, id) => [id, req.user.name],
-    (c, req) => push.notify(parentNames(), { title: 'Ready to check', body: cap(req.user.name) + ' finished: ' + c.title, tag: 'review' + c.id }));
+    `UPDATE chores SET
+       part1_done_at = CASE WHEN part2_title IS NOT NULL AND part1_done_at IS NULL THEN now() ELSE part1_done_at END,
+       status = CASE WHEN part2_title IS NOT NULL AND part1_done_at IS NULL THEN 'claimed' ELSE 'done' END,
+       done_at = CASE WHEN part2_title IS NOT NULL AND part1_done_at IS NULL THEN NULL ELSE now() END
+     WHERE id=$1 AND claimed_by=$2 AND status='claimed' AND kind='posted'
+       AND ($3::int IS NULL
+         OR ($3 = 1 AND part2_title IS NOT NULL AND part1_done_at IS NULL)
+         OR ($3 = 2 AND (part2_title IS NULL OR part1_done_at IS NOT NULL)))
+     RETURNING *`,
+    (req, id) => {
+      const part = Number((req.body || {}).part);
+      return [id, req.user.name, part === 1 || part === 2 ? part : null];
+    },
+    (c, req) => push.notify(parentNames(), c.status === 'claimed'
+      ? { title: 'Part 1 done', body: cap(req.user.name) + ' did: ' + c.title + '. Next: ' + c.part2_title, tag: 'part1' + c.id }
+      : { title: 'Ready to check', body: cap(req.user.name) + ' finished: ' + c.title + (c.part2_title ? ' and ' + c.part2_title : ''), tag: 'review' + c.id }));
   act('return', needParent,
     "UPDATE chores SET status='claimed', done_at=NULL, review_note=$2 WHERE id=$1 AND status='done' AND kind='posted' RETURNING *",
     (req, id) => [id, note(req)],
@@ -619,7 +699,7 @@ module.exports = function mount(app, { auth, loadUsers }) {
     (c) => push.notify([c.claimed_by], { title: 'You got paid', body: usd(c.amount_cents) + ' for ' + c.title, tag: 'paid' + c.id }));
   act('release', needParent,
     `UPDATE chores SET status = CASE WHEN due_at > now() THEN 'open' ELSE 'expired' END,
-       claimed_by=NULL, claimed_at=NULL WHERE id=$1 AND status='claimed' RETURNING *`,
+       claimed_by=NULL, claimed_at=NULL, part1_done_at=NULL WHERE id=$1 AND status='claimed' RETURNING *`,
     (req, id) => [id]);
   act('cancel', needParent,
     "UPDATE chores SET status='cancelled' WHERE id=$1 AND status IN ('open','claimed') RETURNING *",
