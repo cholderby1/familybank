@@ -168,6 +168,8 @@ async function start() {
   $('#cRepeat').value = 'once';
   syncRepeat();
   setDefaultDue();
+  $('#cHas2').checked = false;
+  syncPart2();
 
   setupNotifications();
   setTab('chores');
@@ -258,7 +260,22 @@ function setDefaultDue() {
   const d = new Date(Date.now() + 86400e3);
   d.setHours(17, 0, 0, 0);
   $('#cDue').value = localInput(d);
+  $('#c2Due').value = '';
 }
+// The day after `from` at 6 PM: a starting point for a second part's due time.
+function dayAfter(from) {
+  const d = isNaN(from) ? new Date(Date.now() + 86400e3) : new Date(from);
+  d.setDate(d.getDate() + 1);
+  d.setHours(18, 0, 0, 0);
+  return d;
+}
+function syncPart2() {
+  const on = $('#cHas2').checked;
+  show('#part2Box', on);
+  $('#c2Title').required = on;
+  if (on && !$('#c2Due').value) $('#c2Due').value = localInput(dayAfter(new Date($('#cDue').value)));
+}
+$('#cHas2').addEventListener('change', syncPart2);
 
 let lastChores = [];
 let lastRecurring = [];
@@ -330,6 +347,7 @@ function choreCard(c) {
   if (me.role === 'parent' && c.status === 'open') t.append(el('span', 'badge', c.assignedTo ? 'Only ' + cap(c.assignedTo) : 'Either child'));
   if (c.repeats && me.role === 'parent') t.append(el('span', 'badge', 'Repeats'));
   if (c.kind === 'self') t.append(el('span', 'badge', 'Reported by ' + cap(c.claimedBy)));
+  if (c.part2) t.append(el('span', 'badge', '2 parts'));
   const awaitingPay = c.kind === 'self' && c.status === 'done';
   const noPay = c.kind === 'self' && c.status === 'declined';
   row.append(t, el('span', 'pay', noPay ? '' : awaitingPay ? (me.role === 'parent' ? 'You set the pay' : 'Parent sets the pay') : cents(c.amountCents)));
@@ -340,13 +358,33 @@ function choreCard(c) {
     if (c.status === 'claimed' && me.role === 'child') d.open = true;
     card.append(d);
   }
-  const late = c.status === 'claimed' && new Date(c.dueAt) < new Date();
+  const late = c.status === 'claimed' && new Date(nextDue(c)) < new Date();
   if (c.kind === 'self') card.append(el('p', 'meta', 'Reported ' + when(c.doneAt || c.dueAt)));
+  else if (c.part2) partLines(card, c, late);
   else card.append(el('p', 'meta' + (late ? ' late' : ''), (late ? 'Overdue, was due ' : 'Due ') + when(c.dueAt)));
   if (c.claimedBy && me.role === 'parent' && c.kind !== 'self') card.append(el('p', 'meta', 'Taken by ' + cap(c.claimedBy)));
   if (c.reviewNote && c.status === 'claimed') card.append(el('p', 'note', 'Sent back: ' + c.reviewNote));
   if (c.status === 'declined') card.append(el('p', 'note', 'Not approved' + (c.reviewNote ? ': ' + c.reviewNote : '.')));
   return card;
+}
+
+/* ---------------- Two-part chores ---------------- */
+// A chore can have a second part with its own due time (for example, bring the trash can back the next day).
+// The child checks off part 1, then part 2. It goes to a parent to check, and pays, only after both.
+const onPart2 = (c) => !!(c.part2 && c.part1DoneAt);
+// The due time that matters right now: part 2's once part 1 is checked off.
+const nextDue = (c) => (onPart2(c) ? c.part2.dueAt : c.dueAt);
+function partLines(card, c, late) {
+  const p1Done = !!c.part1DoneAt || ['done', 'approved', 'paid'].includes(c.status);
+  const p2Done = !!c.doneAt && ['done', 'approved', 'paid'].includes(c.status);
+  const line = (n, title, dueAt, doneAt, isDone, isLate) => {
+    const text = 'Part ' + n + ': ' + title + ' - ' + (isDone
+      ? 'done' + (doneAt ? ' ' + when(doneAt) : '')
+      : (isLate ? 'overdue, was due ' : 'due ') + when(dueAt));
+    return el('p', 'meta' + (isLate ? ' late' : ''), (isDone ? '\u2713 ' : '') + text);
+  };
+  card.append(line(1, c.title, c.dueAt, c.part1DoneAt, p1Done, late && !onPart2(c)));
+  card.append(line(2, c.part2.title, c.part2.dueAt, c.doneAt, p2Done, late && onPart2(c)));
 }
 
 /* ---------------- Cleanup charges ---------------- */
@@ -552,6 +590,48 @@ async function sendTool(form, save, url, body) {
   closeTool();
 }
 
+// The second part's fields on an edit form. `cur` is the current second part (or null).
+// canToggle: whether it can be added or removed (false once part 1 is done, or after it was sent to check).
+// Returns read(): { part2 } where part2 is null for none, or { error }. With nothing to show, read() returns {}.
+function part2Fields(form, k, cur, { repeating, canToggle, firstDue }) {
+  if (!cur && !canToggle) return () => ({});
+  let has = null;
+  if (canToggle) {
+    const lab = el('label', 'check');
+    has = document.createElement('input');
+    has.type = 'checkbox'; has.id = k + 'Has2'; has.checked = !!cur;
+    lab.append(has, 'Has a second part (like bringing the trash can back the next day)');
+    form.append(lab);
+  }
+  const box = el('div');
+  form.append(box);
+  const title = field(box, k + 'P2Title', 'Second part', textBox(cur ? cur.title : '', 80));
+  let due = null, dueT = null, day = null;
+  if (repeating) {
+    const two = el('div', 'two'), a = el('div'), b = el('div');
+    two.append(a, b); box.append(two);
+    dueT = field(a, k + 'P2Time', 'Second part due by', document.createElement('input'));
+    dueT.type = 'time'; dueT.value = cur ? cur.dueTime : '18:00';
+    day = field(b, k + 'P2Day', 'On', document.createElement('select'));
+    day.append(new Option('The next day', 'next'), new Option('The same day', 'same'));
+    day.value = cur && !cur.nextDay ? 'same' : 'next';
+  } else {
+    due = field(box, k + 'P2Due', 'Second part due', document.createElement('input'));
+    due.type = 'datetime-local';
+    due.value = localInput(cur ? new Date(cur.dueAt) : dayAfter(firstDue ? firstDue() : NaN));
+  }
+  const sync = () => { const on = !has || has.checked; box.hidden = !on; title.required = on; if (dueT) dueT.required = on; if (due) due.required = on; };
+  if (has) has.addEventListener('change', sync);
+  sync();
+  return () => {
+    if (has && !has.checked) return { part2: null };
+    if (repeating) return { part2: { title: title.value, dueTime: dueT.value, nextDay: day.value === 'next' } };
+    const d = new Date(due.value);
+    if (isNaN(d)) return { error: 'Pick a due date and time for the second part.' };
+    return { part2: { title: title.value, dueAt: d.toISOString() } };
+  };
+}
+
 function choreEditForm(c) {
   const form = el('form', 'toolForm');
   const k = 'e' + c.id;
@@ -563,6 +643,12 @@ function choreEditForm(c) {
   const who = !self && c.status === 'open' ? field(form, k + 'Who', 'Who can take it', kidPicker(c.assignedTo, 'Either child (first to tap)')) : null;
   let due = null;
   if (!self) { due = field(form, k + 'Due', 'Due', document.createElement('input')); due.type = 'datetime-local'; due.required = true; due.value = localInput(new Date(c.dueAt)); }
+  const readP2 = self ? () => ({}) : part2Fields(form, k, c.part2, {
+    repeating: false,
+    canToggle: c.status === 'open' || (c.status === 'claimed' && !c.part1DoneAt),
+    firstDue: () => (due ? new Date(due.value) : NaN),
+  });
+  if (c.part2 && c.part1DoneAt && c.status === 'claimed') form.append(el('p', 'sub', 'Part 1 is already done, so the second part stays. You can still rename it or change when it is due.'));
   if (self && c.status === 'done') form.append(el('p', 'sub', 'You set the pay when you approve it.'));
   if (c.repeats) form.append(el('p', 'sub', 'This changes only today\'s copy. To change future days, edit it under Repeating chores.'));
   if (c.claimedBy && c.status !== 'open') form.append(el('p', 'sub', cap(c.claimedBy) + ' will get a notice that it changed.'));
@@ -577,6 +663,10 @@ function choreEditForm(c) {
       if (isNaN(d)) { $('#choreMsg').textContent = 'Pick a due date and time.'; return; }
       body.dueAt = d.toISOString();
     }
+    const p2 = readP2();
+    if (p2.error) { $('#choreMsg').textContent = p2.error; return; }
+    if ('part2' in p2) body.part2 = p2.part2;
+    else if (c.part2) body.part2 = { title: c.part2.title, dueAt: c.part2.dueAt };
     sendTool(form, save, `/api/chores/${c.id}/edit`, body);
   });
   return form;
@@ -622,15 +712,17 @@ function templateEditForm(t) {
   two.append(a, b); form.append(two);
   const postT = field(a, k + 'Post', 'Appears at', document.createElement('input')); postT.type = 'time'; postT.value = t.postTime; postT.required = true;
   const dueT = field(b, k + 'Due', 'Due by', document.createElement('input')); dueT.type = 'time'; dueT.value = t.dueTime; dueT.required = true;
+  const readP2 = part2Fields(form, k, t.part2, { repeating: true, canToggle: true });
   form.append(el('p', 'sub', 'Future days use these details. Today\'s copy changes too if nobody has taken it yet.'));
   const save = formButtons(form, 'Save changes');
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     const picked = boxes.filter((x) => x.checked).map((x) => Number(x.value));
     if (!picked.length) { $('#choreMsg').textContent = 'Pick at least one day.'; return; }
+    const p2 = readP2();
     sendTool(form, save, `/api/chores/recurring/${t.id}/edit`, {
       title: title.value, details: details.value, amount: pay.value, assignedTo: who.value || null,
-      days: picked, postTime: postT.value, dueTime: dueT.value,
+      days: picked, postTime: postT.value, dueTime: dueT.value, part2: p2.part2 || null,
     });
   });
   return form;
@@ -662,7 +754,7 @@ function renderChores() {
         }));
         return;
       }
-      card.append(el('p', 'meta', cap(c.claimedBy) + ' says it is done.'));
+      card.append(el('p', 'meta', cap(c.claimedBy) + (c.part2 ? ' says both parts are done.' : ' says it is done.')));
       card.append(actionBtn('Approve', '', () => doAction(c.id, 'approve')));
       card.append(actionBtn('Send back', 'alt', async () => {
         const note = prompt('What needs fixing? (optional)');
@@ -725,6 +817,7 @@ function renderChores() {
       box.append(el('p', 'meta', 'This comes out of ' + cap(kid) + '\'s next chore pay when you tap Mark all paid.'));
     });
     section(box, 'In progress', by('claimed'), parentTools((card, c) => {
+      if (onPart2(c)) card.append(el('p', 'meta', 'Part 1 is done. Waiting on part 2.'));
       card.append(actionBtn('Release to list', 'alt', () => doAction(c.id, 'release')));
       card.append(actionBtn('Cancel', 'alt', () => doAction(c.id, 'cancel')));
     }, { edit: true, complete: true }), 'In progress');
@@ -764,6 +857,8 @@ function renderChores() {
     }
   } else {
     const mine = by('claimed');
+    // A two-part chore with part 1 done no longer counts toward the limit (the server counts the same way).
+    const holding = mine.filter((c) => !onPart2(c)).length;
     const owed = owedBy(me.name);
     const waiting = by('approved').reduce((s, c) => s + (c.amountCents || 0), 0);
     if (owed.length) {
@@ -781,7 +876,7 @@ function renderChores() {
     }, 'Clean up');
     chargeSection(box, 'You owe', owed, null, 'You owe');
     section(box, 'Available', by('open'), (card, c) => {
-      const full = mine.length >= limit;
+      const full = holding >= limit;
       const b = actionBtn(full ? 'At your limit' : 'Take it', '', async () => {
         await doAction(c.id, 'claim');
       });
@@ -789,7 +884,11 @@ function renderChores() {
       card.append(b);
     }, 'Available');
     section(box, 'Mine', mine, (card, c) => {
-      card.append(actionBtn('Mark done', '', () => doAction(c.id, 'done')));
+      if (!c.part2) { card.append(actionBtn('Mark done', '', () => doAction(c.id, 'done'))); return; }
+      if (!onPart2(c)) {
+        card.append(el('p', 'sub', 'You get paid after both parts are done and a parent checks them.'));
+        card.append(actionBtn('Part 1 done', '', () => doAction(c.id, 'done', { part: 1 })));
+      } else card.append(actionBtn('Part 2 done', '', () => doAction(c.id, 'done', { part: 2 })));
     });
     section(box, 'Waiting for a parent to check', by('done'), null, 'Waiting');
     section(box, 'Approved, waiting to be paid', by('approved'), null, 'Approved');
@@ -838,6 +937,7 @@ function renderRecurring() {
     row.append(title, el('span', 'pay', cents(t.amountCents)));
     card.append(row);
     card.append(el('p', 'meta', daysText(t.days) + ' - appears ' + clock(t.postTime) + ', due ' + clock(t.dueTime)));
+    if (t.part2) card.append(el('p', 'meta', 'Then: ' + t.part2.title + ', due ' + clock(t.part2.dueTime) + (t.part2.nextDay ? ' the next day' : ' the same day')));
     card.append(el('p', 'meta', t.assignedTo ? 'Only ' + cap(t.assignedTo) : 'Either child'));
     if (editing === 't' + t.id) { shownEdit = true; card.append(templateEditForm(t)); box.append(card); return; }
     card.append(actionBtn('Edit', 'alt', () => openTool('t' + t.id, null)));
@@ -856,6 +956,9 @@ function repost(c) {
   $('#cAmount').value = (c.amountCents / 100).toFixed(2);
   $('#cWho').value = c.assignedTo || '';
   setDefaultDue();
+  $('#cHas2').checked = !!c.part2;
+  $('#c2Title').value = c.part2 ? c.part2.title : '';
+  syncPart2();
   $('#choreForm').scrollIntoView({ behavior: 'smooth', block: 'start' });
   $('#cTitle').focus();
 }
@@ -865,6 +968,8 @@ function syncRepeat() {
   show('#onceBox', v === 'once');
   show('#repeatBox', v !== 'once');
   show('#daysBox', v === 'pick');
+  show('#p2Once', v === 'once');
+  show('#p2Repeat', v !== 'once');
   $('#choreSubmit').textContent = v === 'once' ? 'Post chore' : 'Save repeating chore';
 }
 $('#cRepeat').addEventListener('change', syncRepeat);
@@ -914,6 +1019,11 @@ $('#choreForm').addEventListener('submit', async (e) => {
     const due = new Date($('#cDue').value);
     if (isNaN(due)) { msg.textContent = 'Pick a due date and time.'; return; }
     body.dueAt = due.toISOString();
+    if ($('#cHas2').checked) {
+      const due2 = new Date($('#c2Due').value);
+      if (isNaN(due2)) { msg.textContent = 'Pick a due date and time for the second part.'; return; }
+      body.part2 = { title: $('#c2Title').value, dueAt: due2.toISOString() };
+    }
   } else {
     url = '/api/chores/recurring';
     body.days = mode === 'daily' ? [0, 1, 2, 3, 4, 5, 6]
@@ -922,6 +1032,7 @@ $('#choreForm').addEventListener('submit', async (e) => {
     body.postTime = $('#cPost').value;
     body.dueTime = $('#cDueTime').value;
     if (!body.days.length) { msg.textContent = 'Pick at least one day.'; return; }
+    if ($('#cHas2').checked) body.part2 = { title: $('#c2Title').value, dueTime: $('#c2DueTime').value, nextDay: $('#c2Day').value === 'next' };
   }
   try {
     const r = await post(url, body);
@@ -929,7 +1040,9 @@ $('#choreForm').addEventListener('submit', async (e) => {
     if (!r.ok) { msg.textContent = j.message || ERRORS[j.error] || 'Could not post that chore.'; return; }
     $('#cTitle').value = ''; $('#cDetails').value = ''; $('#cAmount').value = ''; $('#cWho').value = '';
     document.querySelectorAll('input[name=day]').forEach((x) => { x.checked = false; });
+    $('#cHas2').checked = false; $('#c2Title').value = '';
     setDefaultDue();
+    syncPart2();
   } catch (err) { if (err.message !== 'auth') msg.textContent = 'Could not reach the server.'; return; }
   loadChores(true);
 });
