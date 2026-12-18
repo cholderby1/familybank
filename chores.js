@@ -360,6 +360,66 @@ module.exports = function mount(app, { auth, loadUsers }) {
     res.json({ charge: mapCharge(x.rows[0]) });
   }));
 
+  // Edit a charge that is not finished yet (on its timer, waiting for a cleanup check, or owed).
+  // Who pays and who gets paid can only change while nothing has been paid toward it.
+  // The amount can't go below what was already paid; if it equals it, the charge is paid off.
+  // cleanMinutes (optional): a number of minutes restarts the cleanup timer from now (0 removes it,
+  // so the charge is owed); leave it out to keep the timer as it is.
+  r.post('/charges/:id/edit', needParent, wrap(async (req, res) => {
+    const id = idOf(req);
+    if (!id) return res.status(404).json({ error: 'nocharge' });
+    const cur = (await pool.query(`SELECT * FROM charges WHERE id=$1 AND NOT hidden`, [id])).rows[0];
+    if (!cur) return res.status(404).json({ error: 'nocharge' });
+    if (!['pending', 'cleaning', 'owed'].includes(cur.status)) return res.status(409).json({ error: 'locked' });
+    const b = req.body || {};
+    const title = String(b.title || '').trim();
+    const details = String(b.details || '').trim();
+    const cents = parseCharge(b.amount);
+    if (!title || title.length > 80) return bad(res, 'Say what was cleaned up (80 characters max).');
+    if (details.length > 1500) return bad(res, 'The note is too long (1500 characters max).');
+    if (cents === null) return bad(res, 'The charge must be between $0.01 and $500.');
+    if (cents < cur.settled_cents) return bad(res, usd(cur.settled_cents) + ' was already paid toward this, so it can\'t be less than that.');
+    let child = cur.child, to = cur.owed_to;
+    if (!cur.settled_cents) {
+      child = String(b.child || cur.child);
+      to = String(b.owedTo || cur.owed_to);
+      if (!kidNames().includes(child)) return bad(res, 'Pick which child pays.');
+      if (!parentNames().includes(to)) return bad(res, 'Pick which parent gets paid.');
+    }
+    let status = cur.status, cleanBy = cur.clean_by;
+    const hasTimer = b.cleanMinutes !== undefined && b.cleanMinutes !== null && b.cleanMinutes !== '';
+    if (hasTimer) {
+      const mins = Number(b.cleanMinutes);
+      if (!Number.isInteger(mins) || mins < 0 || mins > 1440 || (mins > 0 && mins < 5)) return bad(res, 'Pick a cleanup time between 5 minutes and 24 hours, or no timer.');
+      if (mins > 0 && cur.settled_cents) return bad(res, 'Part of this is already paid, so it can\'t go back on a timer.');
+      if (mins > 0) { status = 'pending'; cleanBy = new Date(Date.now() + mins * 60e3); }
+      else { status = 'owed'; cleanBy = null; }
+    }
+    const paidOff = cents === cur.settled_cents;
+    const x = await pool.query(
+      `UPDATE charges SET title=$2, details=$3, amount_cents=$4, child=$5, owed_to=$6,
+         status = CASE WHEN $9 THEN 'settled' ELSE $7 END,
+         clean_by = $8,
+         cleaned_at = CASE WHEN $7 = 'cleaning' THEN cleaned_at ELSE NULL END,
+         settled_how = CASE WHEN $9 THEN 'pay' ELSE settled_how END,
+         settled_at = CASE WHEN $9 THEN now() ELSE settled_at END
+       WHERE id=$1 AND status=$10 AND settled_cents=$11 AND NOT hidden RETURNING *`,
+      [id, title, details, cents, child, to, status, cleanBy, paidOff, cur.status, cur.settled_cents]);
+    if (!x.rowCount) return res.status(409).json({ error: 'state' });
+    const g = x.rows[0];
+    if (g.child !== cur.child) {
+      push.notify([cur.child], { title: 'Charge removed', body: cur.title + ' - you do not owe this anymore', tag: 'charge' + id });
+      push.notify([g.child], { title: 'You owe ' + cap(g.owed_to), body: g.title + ' - ' + usd(g.amount_cents), tag: 'charge' + id });
+    } else {
+      const changed = g.title !== cur.title || g.details !== cur.details || g.amount_cents !== cur.amount_cents || g.owed_to !== cur.owed_to
+        || g.status !== cur.status || String(g.clean_by) !== String(cur.clean_by);
+      if (changed) push.notify([g.child], g.status === 'pending'
+        ? { title: 'Charge changed: clean it up by ' + clock(g.clean_by), body: g.title + ' - or you pay ' + cap(g.owed_to) + ' ' + usd(g.amount_cents - g.settled_cents), tag: 'charge' + id }
+        : { title: 'Charge changed', body: g.title + ' - ' + usd(g.amount_cents - g.settled_cents) + (g.status === 'settled' ? ', paid off' : ' to ' + cap(g.owed_to)), tag: 'charge' + id });
+    }
+    res.json({ charge: mapCharge(g) });
+  }));
+
   const chargeAct = (name, sql, after) =>
     r.post(`/charges/:id/${name}`, needParent, wrap(async (req, res) => {
       const id = idOf(req);
