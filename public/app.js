@@ -350,6 +350,7 @@ function choreCard(c) {
 
 /* ---------------- Cleanup charges ---------------- */
 // What a child still owes, oldest first. Chore pay goes to these in this order (the server does the same).
+const OPEN = ['pending', 'cleaning', 'owed'];
 const owedBy = (kid) => lastCharges.filter((g) => g.status === 'owed' && g.child === kid);
 const leftOf = (list) => list.reduce((s, g) => s + g.leftCents, 0);
 // How much of `earned` goes to each parent, and how much is still owed after that.
@@ -377,7 +378,7 @@ function chargeCard(g) {
   const row = el('div', 'row');
   const t = el('span', 't', g.title);
   t.append(el('span', 'badge', 'Cleanup'));
-  row.append(t, el('span', 'pay' + (g.status === 'owed' ? ' owe' : ''), '-' + cents(g.amountCents)));
+  row.append(t, el('span', 'pay' + (OPEN.includes(g.status) ? ' owe' : ''), '-' + cents(g.amountCents)));
   card.append(row);
   if (g.details) {
     const d = el('details', 'instr');
@@ -386,9 +387,18 @@ function chargeCard(g) {
   }
   const who = me.role === 'parent' ? cap(g.child) + ' pays ' + cap(g.owedTo) : 'You pay ' + cap(g.owedTo);
   card.append(el('p', 'meta', who + '. Charged ' + when(g.createdAt) + (g.createdBy !== g.owedTo ? ' by ' + cap(g.createdBy) : '') + '.'));
+  if (g.status === 'pending') {
+    const mins = Math.ceil((new Date(g.cleanBy) - Date.now()) / 60000);
+    const by = new Date(g.cleanBy).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    card.append(el('p', 'meta late', mins > 0
+      ? 'Clean it up by ' + by + ' (' + (mins >= 60 ? Math.floor(mins / 60) + ' hr ' + (mins % 60) + ' min' : mins + ' min') + ' left), or ' + (me.role === 'parent' ? 'it is owed.' : 'you pay this.')
+      : 'Time is up.'));
+  }
+  if (g.status === 'cleaning') card.append(el('p', 'note', me.role === 'parent' ? cap(g.child) + ' says it is cleaned up. Check it, then tap below.' : 'You said it is cleaned up. Waiting for a parent to check.'));
   if (g.status === 'owed' && g.settledCents) card.append(el('p', 'meta', cents(g.settledCents) + ' paid so far, ' + cents(g.leftCents) + ' left.'));
   if (g.status === 'settled') card.append(el('p', 'meta', g.settledHow === 'pay' ? 'Paid off from chore pay.' : 'Paid off.'));
-  if (g.status === 'cancelled') card.append(el('p', 'meta', 'Dropped' + (g.settledCents ? ' after ' + cents(g.settledCents) + ' was paid.' : '.')));
+  if (g.status === 'cancelled') card.append(el('p', 'meta', g.settledHow === 'cleaned' ? 'Cleaned up in time, so the charge was removed.'
+    : 'Dropped' + (g.settledCents ? ' after ' + cents(g.settledCents) + ' was paid.' : '.')));
   return card;
 }
 function chargeSection(box, title, list, decorate, short) {
@@ -611,6 +621,16 @@ function renderChores() {
         await doAction(c.id, 'return', { note });
       }));
     }, { edit: true }), 'To review');
+    // Cleanup charges with a timer still running, or waiting for a parent to check the cleanup.
+    const timers = lastCharges.filter((g) => g.status === 'cleaning').concat(lastCharges.filter((g) => g.status === 'pending'));
+    chargeSection(box, 'Cleanup timers', timers, (card, g) => {
+      card.append(actionBtn(g.status === 'cleaning' ? 'Looks good, remove charge' : 'Cleaned up, remove charge', '', () => doCharge(g.id, 'clean-ok')));
+      if (g.status === 'cleaning') card.append(actionBtn('Not clean yet', 'alt', () => doCharge(g.id, 'clean-no')));
+      card.append(actionBtn('Drop charge', 'alt', async () => {
+        if (!confirm('Drop "' + g.title + '"? ' + cap(g.child) + ' will not owe anything for it.')) return;
+        await doCharge(g.id, 'cancel');
+      }));
+    }, 'Timers');
     // Approved chores, one group per child, with a total and a button to mark the whole group paid.
     const approved = by('approved');
     [...new Set(approved.map((c) => c.claimedBy))].forEach((kid) => {
@@ -674,7 +694,7 @@ function renderChores() {
       }, { complete: c.status === 'expired' && c.kind !== 'self' }); // a child did an expired chore after all
       tools(card, c);
     }, 'Recent');
-    const oldCharges = lastCharges.filter((g) => g.status !== 'owed');
+    const oldCharges = lastCharges.filter((g) => !OPEN.includes(g.status));
     chargeSection(box, 'Recent cleanup charges', oldCharges, (card, g) => {
       card.append(actionBtn('Delete', 'alt', async () => {
         if (!confirm('Remove "' + g.title + '" from the list?')) return;
@@ -707,6 +727,9 @@ function renderChores() {
         + (bal < 0 ? ', so do chores to earn it back.' : '.')));
       box.append(card);
     }
+    chargeSection(box, 'Clean up to cancel', lastCharges.filter((g) => g.status === 'pending' || g.status === 'cleaning'), (card, g) => {
+      if (g.status === 'pending' && new Date(g.cleanBy) > Date.now()) card.append(actionBtn('I cleaned it up', '', () => doCharge(g.id, 'cleaned')));
+    }, 'Clean up');
     chargeSection(box, 'You owe', owed, null, 'You owe');
     section(box, 'Available', by('open'), (card, c) => {
       const full = mine.length >= limit;
@@ -723,7 +746,7 @@ function renderChores() {
     section(box, 'Approved, waiting to be paid', by('approved'), null, 'Approved');
     section(box, 'Paid', by('paid'));
     section(box, 'Not approved', by('declined'));
-    chargeSection(box, 'Cleanups paid off', lastCharges.filter((g) => g.status !== 'owed'), null, 'Paid off');
+    chargeSection(box, 'Finished charges', lastCharges.filter((g) => !OPEN.includes(g.status)), null, 'Finished');
   }
   renderRecurring();
   // A chore that was being edited or marked done may have changed or gone (paid, cancelled) meanwhile.
@@ -815,7 +838,7 @@ $('#chargeForm').addEventListener('submit', async (e) => {
   const msg = $('#choreMsg');
   msg.textContent = '';
   if (!$('#gChild').value) { msg.textContent = 'Pick which child pays.'; $('#gChild').focus(); return; }
-  const body = { title: $('#gTitle').value, details: $('#gDetails').value, amount: $('#gAmount').value, child: $('#gChild').value, owedTo: $('#gTo').value };
+  const body = { title: $('#gTitle').value, details: $('#gDetails').value, amount: $('#gAmount').value, child: $('#gChild').value, owedTo: $('#gTo').value, cleanMinutes: Number($('#gTimer').value) };
   const btn = $('#chargeForm button[type=submit]');
   btn.disabled = true;
   try {
