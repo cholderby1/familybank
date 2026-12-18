@@ -50,6 +50,16 @@ Chores a child did on their own:
 
 Not built yet: push notifications, transaction notes.
 
+## Cleanup charges
+
+When a parent has to clean up after a child, the child pays that parent.
+- On the Chores tab, a parent fills in **Cleanup charge**: what had to be cleaned up, who pays, the amount, who gets paid (starts on Mom), and an optional note. The child gets a notice.
+- The charge comes out of the child's next chore pay. Under **Pay NAME**, the app works out how much goes to the parent who is owed and how much to send the child, and **Mark all paid** shows the amount to send. Older charges are paid first, and part of a charge can be paid.
+- If a child owes more than they have earned, nothing is sent and the rest stays owed. The child's **chore balance** (pay waiting minus what they owe) shows below zero until they earn it back.
+- Under **NAME owes**, a parent can tap **Paid off another way** (for example, the child sent it from their own account) or **Drop charge**.
+- Nothing here moves money or changes the bank balance on the Bank tab. As with chores, the money moves in the Arvest app.
+- The charges table is created automatically the first time the app opens after this update. Nothing in the existing chore table changes.
+
 ## Colors
 
 Everyone can tap **Colors** at the top to pick an app color (8 choices) and Light, Dark or Auto. It is saved in the database under their name, so it follows them to any phone. When a parent views a child on the Bank tab, the app shows that child's colors. Money in and out stay green and red whatever color is picked. Signing out puts the phone back to blue. Needs `DATABASE_URL`.
@@ -72,7 +82,7 @@ Notes:
 ## Safety
 - `.env` holds your bank access. Never share it, commit it, or paste it anywhere.
 - Children only ever receive their own account's data. Parents can view anyone's.
-- Only parents can post, approve, pay, release, or cancel chores. Only children can claim or finish them, and only their own.
+- Only parents can post, approve, pay, release, or cancel chores, and only parents can add, settle, or drop cleanup charges. Only children can claim or finish them, and only their own.
 - Balances are cached 5 minutes and nothing bank-related is stored in the phone's cache.
 - 5 wrong passcodes locks that name for 15 minutes (the count resets if the server restarts).
 - If Arvest does not provide transactions to Plaid, the app still shows balances and says transactions are unavailable.

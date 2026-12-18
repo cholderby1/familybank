@@ -154,6 +154,17 @@ async function start() {
   (me.kids || []).forEach((k) => who.append(new Option('Only ' + cap(k), k)));
   show('#choreForm', me.role === 'parent');
   show('#selfForm', me.role === 'child');
+  show('#chargeForm', me.role === 'parent');
+  if (me.role === 'parent') {
+    const gc = $('#gChild');
+    gc.replaceChildren(new Option('Pick a child', ''));
+    (me.kids || []).forEach((k) => gc.append(new Option(cap(k), k)));
+    if ((me.kids || []).length === 1) gc.value = me.kids[0];
+    const gt = $('#gTo');
+    gt.replaceChildren();
+    (me.parents || []).forEach((p) => gt.append(new Option(cap(p), p)));
+    gt.value = (me.parents || []).includes('mom') ? 'mom' : me.name;
+  }
   $('#cRepeat').value = 'once';
   syncRepeat();
   setDefaultDue();
@@ -250,6 +261,7 @@ function setDefaultDue() {
 
 let lastChores = [];
 let lastRecurring = [];
+let lastCharges = [];
 let limit = 3;
 // A parent can have one chore open for editing ('c' + id, or 't' + id for a repeating chore),
 // or one chore open to mark done for a child. While either is open the list is not redrawn
@@ -272,6 +284,7 @@ async function loadChores(quiet) {
   } catch (e) { if (e.message !== 'auth' && !quiet) msg.textContent = 'Could not load chores. Check your connection.'; return; }
   msg.textContent = '';
   lastChores = data.chores;
+  lastCharges = data.charges || [];
   limit = data.limit;
   // Do not redraw the list under someone who is typing in it (the pay box on a review card).
   const typing = document.activeElement;
@@ -333,6 +346,66 @@ function choreCard(c) {
   if (c.reviewNote && c.status === 'claimed') card.append(el('p', 'note', 'Sent back: ' + c.reviewNote));
   if (c.status === 'declined') card.append(el('p', 'note', 'Not approved' + (c.reviewNote ? ': ' + c.reviewNote : '.')));
   return card;
+}
+
+/* ---------------- Cleanup charges ---------------- */
+// What a child still owes, oldest first. Chore pay goes to these in this order (the server does the same).
+const owedBy = (kid) => lastCharges.filter((g) => g.status === 'owed' && g.child === kid);
+const leftOf = (list) => list.reduce((s, g) => s + g.leftCents, 0);
+// How much of `earned` goes to each parent, and how much is still owed after that.
+function splitPay(earned, list) {
+  let left = earned;
+  const to = {};
+  list.forEach((g) => {
+    const take = Math.min(left, g.leftCents);
+    if (take > 0) { to[g.owedTo] = (to[g.owedTo] || 0) + take; left -= take; }
+  });
+  return { applied: earned - left, send: left, to, stillOwed: leftOf(list) - (earned - left) };
+}
+// "Mom $2.00 and Dad $1.00"
+const perParent = (to) => Object.entries(to).map(([p, c]) => cap(p) + ' ' + cents(c)).join(' and ');
+// Where the money goes: "Mom", or "Mom ($1.00) and Dad ($1.50)"
+const toWho = (to) => { const e = Object.entries(to); return e.length === 1 ? cap(e[0][0]) : e.map(([p, c]) => cap(p) + ' (' + cents(c) + ')').join(' and '); };
+function owedText(list) {
+  const to = {};
+  list.forEach((g) => { to[g.owedTo] = (to[g.owedTo] || 0) + g.leftCents; });
+  return perParent(to);
+}
+
+function chargeCard(g) {
+  const card = el('div', 'card chore');
+  const row = el('div', 'row');
+  const t = el('span', 't', g.title);
+  t.append(el('span', 'badge', 'Cleanup'));
+  row.append(t, el('span', 'pay' + (g.status === 'owed' ? ' owe' : ''), '-' + cents(g.amountCents)));
+  card.append(row);
+  if (g.details) {
+    const d = el('details', 'instr');
+    d.append(el('summary', null, 'Note'), el('div', null, g.details));
+    card.append(d);
+  }
+  const who = me.role === 'parent' ? cap(g.child) + ' pays ' + cap(g.owedTo) : 'You pay ' + cap(g.owedTo);
+  card.append(el('p', 'meta', who + '. Charged ' + when(g.createdAt) + (g.createdBy !== g.owedTo ? ' by ' + cap(g.createdBy) : '') + '.'));
+  if (g.status === 'owed' && g.settledCents) card.append(el('p', 'meta', cents(g.settledCents) + ' paid so far, ' + cents(g.leftCents) + ' left.'));
+  if (g.status === 'settled') card.append(el('p', 'meta', g.settledHow === 'pay' ? 'Paid off from chore pay.' : 'Paid off.'));
+  if (g.status === 'cancelled') card.append(el('p', 'meta', 'Dropped' + (g.settledCents ? ' after ' + cents(g.settledCents) + ' was paid.' : '.')));
+  return card;
+}
+function chargeSection(box, title, list, decorate, short) {
+  if (!list.length) return;
+  box.append(jumpHeading(title, short, list.length));
+  list.forEach((g) => { const card = chargeCard(g); decorate && decorate(card, g); box.append(card); });
+}
+async function doCharge(id, name) {
+  const msg = $('#choreMsg');
+  try {
+    const r = await post(`/api/chores/charges/${id}/${name}`);
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      msg.textContent = j.error === 'state' ? 'That charge changed. The list has been refreshed.' : 'That did not work. Try again.';
+    } else msg.textContent = '';
+  } catch (e) { if (e.message !== 'auth') msg.textContent = 'Could not reach the server.'; }
+  await loadChores(true);
 }
 
 function section(box, title, list, decorate, short) {
@@ -546,15 +619,41 @@ function renderChores() {
       section(box, 'Pay ' + cap(kid) + ': ' + cents(total) + ' (' + group.length + (group.length === 1 ? ' chore)' : ' chores)'), group, parentTools((card, c) => {
         card.append(actionBtn('Mark paid', 'alt', () => doAction(c.id, 'paid')));
       }, { edit: true }), 'Pay ' + cap(kid));
-      box.append(el('p', 'meta', 'Send ' + cents(total) + ' to ' + cap(kid) + ' in the Arvest app, then tap below.'));
-      box.append(actionBtn('Mark all paid (' + cents(total) + ')', '', async () => {
-        if (!confirm('Mark ' + group.length + (group.length === 1 ? ' chore' : ' chores') + ' paid for ' + cap(kid) + ' (' + cents(total) + ')?')) return;
+      const owed = owedBy(kid);
+      const sp = splitPay(total, owed);
+      let howTo;
+      if (!sp.applied) howTo = 'Send ' + cents(total) + ' to ' + cap(kid) + ' in the Arvest app, then tap below.';
+      else if (sp.send) howTo = cap(kid) + ' owes ' + owedText(owed) + ' for cleanups, so ' + cents(sp.applied) + ' of this goes to ' + toWho(sp.to)
+        + '. Send ' + cents(sp.send) + ' to ' + cap(kid) + ' in the Arvest app, then tap below.';
+      else howTo = 'All ' + cents(total) + ' goes to ' + toWho(sp.to) + ' for ' + cap(kid) + '\'s cleanups, so send ' + cap(kid) + ' nothing. Tap below.'
+        + (sp.stillOwed ? ' ' + cap(kid) + ' will still owe ' + cents(sp.stillOwed) + '.' : '');
+      box.append(el('p', 'meta', howTo));
+      const label = sp.applied ? 'Mark all paid (send ' + cents(sp.send) + ')' : 'Mark all paid (' + cents(total) + ')';
+      box.append(actionBtn(label, '', async () => {
+        const ask = 'Mark ' + group.length + (group.length === 1 ? ' chore' : ' chores') + ' paid for ' + cap(kid) + ' (' + cents(total) + ')?'
+          + (sp.applied ? ' ' + cents(sp.applied) + ' goes to what they owe, and you send them ' + cents(sp.send) + '.' : '');
+        if (!confirm(ask)) return;
         try {
-          const r = await post('/api/chores/pay-all', { child: kid, ids: group.map((c) => c.id) });
+          const r = await post('/api/chores/pay-all', { child: kid, ids: group.map((c) => c.id), chargeIds: owed.map((g) => g.id) });
           $('#choreMsg').textContent = r.ok ? '' : 'That did not work. Try again.';
         } catch (e) { if (e.message !== 'auth') $('#choreMsg').textContent = 'Could not reach the server.'; }
         await loadChores(true);
       }));
+    });
+    // What each child owes for cleanups, one group per child.
+    [...new Set(lastCharges.filter((g) => g.status === 'owed').map((g) => g.child))].forEach((kid) => {
+      const owed = owedBy(kid);
+      chargeSection(box, cap(kid) + ' owes ' + cents(leftOf(owed)), owed, (card, g) => {
+        card.append(actionBtn('Paid off another way', 'alt', async () => {
+          if (!confirm('Mark "' + g.title + '" paid off? Use this if ' + cap(kid) + ' paid ' + cap(g.owedTo) + ' some other way, so it does not come out of chore pay.')) return;
+          await doCharge(g.id, 'direct');
+        }));
+        card.append(actionBtn('Drop charge', 'alt', async () => {
+          if (!confirm('Drop "' + g.title + '"? ' + cap(kid) + ' will not owe the ' + cents(g.leftCents) + ' that is left.')) return;
+          await doCharge(g.id, 'cancel');
+        }));
+      }, cap(kid) + ' owes');
+      box.append(el('p', 'meta', 'This comes out of ' + cap(kid) + '\'s next chore pay when you tap Mark all paid.'));
     });
     section(box, 'In progress', by('claimed'), parentTools((card, c) => {
       card.append(actionBtn('Release to list', 'alt', () => doAction(c.id, 'release')));
@@ -575,9 +674,17 @@ function renderChores() {
       }, { complete: c.status === 'expired' && c.kind !== 'self' }); // a child did an expired chore after all
       tools(card, c);
     }, 'Recent');
-    if (old.length) {
-      const clr = actionBtn('Clear all finished (' + old.length + ')', 'alt', async () => {
-        if (!confirm('Remove all ' + old.length + ' finished chores from the list? Open and unpaid chores stay.')) return;
+    const oldCharges = lastCharges.filter((g) => g.status !== 'owed');
+    chargeSection(box, 'Recent cleanup charges', oldCharges, (card, g) => {
+      card.append(actionBtn('Delete', 'alt', async () => {
+        if (!confirm('Remove "' + g.title + '" from the list?')) return;
+        await doCharge(g.id, 'delete');
+      }));
+    }, 'Recent charges');
+    const finished = old.length + oldCharges.length;
+    if (finished) {
+      const clr = actionBtn('Clear all finished (' + finished + ')', 'alt', async () => {
+        if (!confirm('Remove all ' + finished + ' finished chores and charges from the list? Open, unpaid and owed ones stay.')) return;
         try {
           const r = await post('/api/chores/clear-finished');
           $('#choreMsg').textContent = r.ok ? '' : 'That did not work. Try again.';
@@ -588,6 +695,19 @@ function renderChores() {
     }
   } else {
     const mine = by('claimed');
+    const owed = owedBy(me.name);
+    const waiting = by('approved').reduce((s, c) => s + (c.amountCents || 0), 0);
+    if (owed.length) {
+      // Chore balance: pay waiting for them, minus what they owe for cleanups. It can go below zero.
+      const bal = waiting - leftOf(owed);
+      const card = el('div', 'card');
+      card.dataset.jump = 'Balance';
+      card.append(el('p', 'acct', 'Your chore balance'), el('p', 'balance' + (bal < 0 ? ' neg' : ''), (bal < 0 ? '-' : '') + cents(Math.abs(bal))));
+      card.append(el('p', 'sub', 'You owe ' + owedText(owed) + ' for cleanups. It comes out of your chore pay'
+        + (bal < 0 ? ', so do chores to earn it back.' : '.')));
+      box.append(card);
+    }
+    chargeSection(box, 'You owe', owed, null, 'You owe');
     section(box, 'Available', by('open'), (card, c) => {
       const full = mine.length >= limit;
       const b = actionBtn(full ? 'At your limit' : 'Take it', '', async () => {
@@ -603,6 +723,7 @@ function renderChores() {
     section(box, 'Approved, waiting to be paid', by('approved'), null, 'Approved');
     section(box, 'Paid', by('paid'));
     section(box, 'Not approved', by('declined'));
+    chargeSection(box, 'Cleanups paid off', lastCharges.filter((g) => g.status !== 'owed'), null, 'Paid off');
   }
   renderRecurring();
   // A chore that was being edited or marked done may have changed or gone (paid, cancelled) meanwhile.
@@ -686,6 +807,24 @@ $('#selfForm').addEventListener('submit', async (e) => {
     if (!r.ok) { msg.textContent = j.message || ERRORS[j.error] || 'Could not send that.'; return; }
     $('#sTitle').value = ''; $('#sDetails').value = '';
   } catch (err) { if (err.message !== 'auth') msg.textContent = 'Could not reach the server.'; return; }
+  loadChores(true);
+});
+
+$('#chargeForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = $('#choreMsg');
+  msg.textContent = '';
+  if (!$('#gChild').value) { msg.textContent = 'Pick which child pays.'; $('#gChild').focus(); return; }
+  const body = { title: $('#gTitle').value, details: $('#gDetails').value, amount: $('#gAmount').value, child: $('#gChild').value, owedTo: $('#gTo').value };
+  const btn = $('#chargeForm button[type=submit]');
+  btn.disabled = true;
+  try {
+    const r = await post('/api/chores/charges', body);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { msg.textContent = j.message || ERRORS[j.error] || 'Could not add that charge.'; btn.disabled = false; return; }
+    $('#gTitle').value = ''; $('#gDetails').value = ''; $('#gAmount').value = '';
+  } catch (err) { if (err.message !== 'auth') msg.textContent = 'Could not reach the server.'; btn.disabled = false; return; }
+  btn.disabled = false;
   loadChores(true);
 });
 

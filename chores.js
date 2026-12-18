@@ -47,6 +47,21 @@ CREATE TABLE IF NOT EXISTS chore_templates (
   active BOOLEAN NOT NULL DEFAULT true,
   created_by TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS charges (
+  id SERIAL PRIMARY KEY,
+  child TEXT NOT NULL,
+  title TEXT NOT NULL,
+  details TEXT NOT NULL DEFAULT '',
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+  owed_to TEXT NOT NULL,
+  settled_cents INTEGER NOT NULL DEFAULT 0 CHECK (settled_cents >= 0 AND settled_cents <= amount_cents),
+  status TEXT NOT NULL DEFAULT 'owed',
+  settled_how TEXT,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  settled_at TIMESTAMPTZ,
+  hidden BOOLEAN NOT NULL DEFAULT false
 );`;
 let ready = null;
 const init = () => (ready ||= pool.query(SCHEMA).catch((e) => { ready = null; throw e; }));
@@ -57,6 +72,14 @@ const map = (r) => ({
   assignedTo: r.assigned_to, dueAt: r.due_at, status: r.status,
   claimedBy: r.claimed_by, doneAt: r.done_at, reviewNote: r.review_note,
   kind: r.kind, repeats: r.template_id != null,
+});
+// A cleanup charge: a child pays a parent for a mess that parent cleaned up.
+// status: owed (some or all still to pay), settled, cancelled (dropped by a parent).
+// settled_how: pay (taken out of chore pay), direct (paid some other way).
+const mapCharge = (r) => ({
+  id: r.id, child: r.child, title: r.title, details: r.details, amountCents: r.amount_cents,
+  owedTo: r.owed_to, settledCents: r.settled_cents, leftCents: r.amount_cents - r.settled_cents,
+  status: r.status, settledHow: r.settled_how, createdBy: r.created_by, createdAt: r.created_at, settledAt: r.settled_at,
 });
 const mapTemplate = (r) => ({
   id: r.id, title: r.title, details: r.details, amountCents: r.amount_cents,
@@ -70,6 +93,10 @@ const wrap = (fn) => async (req, res) => {
 };
 const needParent = (req, res, next) => (req.user.role === 'parent' ? next() : res.status(403).json({ error: 'forbidden' }));
 const needChild = (req, res, next) => (req.user.role === 'child' ? next() : res.status(403).json({ error: 'forbidden' }));
+const parseCharge = (v) => {
+  const c = parseCents(v);
+  return c && c > 0 ? c : null;
+};
 const parseCents = (v) => {
   const s = String(v ?? '').trim();
   const c = s === '' ? NaN : Math.round(Number(s) * 100);
@@ -116,7 +143,13 @@ module.exports = function mount(app, { auth, loadUsers }) {
       : pool.query(`SELECT * FROM chores WHERE NOT hidden AND ((status='open' AND kind='posted' AND (assigned_to IS NULL OR assigned_to=$1))
           OR (claimed_by=$1 AND (status IN ('claimed','done','approved') OR due_at > now() - interval '30 days')))
           ORDER BY due_at LIMIT 300`, [req.user.name]);
-    res.json({ chores: (await q).rows.map(map), limit: LIMIT });
+    const cq = req.user.role === 'parent'
+      ? pool.query(`SELECT * FROM charges WHERE NOT hidden AND (status='owed' OR created_at > now() - interval '30 days')
+          ORDER BY created_at, id LIMIT 300`)
+      : pool.query(`SELECT * FROM charges WHERE NOT hidden AND child=$1 AND (status='owed' OR created_at > now() - interval '30 days')
+          ORDER BY created_at, id LIMIT 300`, [req.user.name]);
+    const [cr, ch] = await Promise.all([q, cq]);
+    res.json({ chores: cr.rows.map(map), charges: ch.rows.map(mapCharge), limit: LIMIT });
   }));
 
   // ---- Repeating chores (parents) ----
@@ -233,23 +266,108 @@ module.exports = function mount(app, { auth, loadUsers }) {
 
   // Mark several approved chores paid at once (parents). The app sends the ids it showed, so a chore
   // approved a moment ago and not yet seen is never paid by accident.
+  // If the app also sends the child's cleanup charges it showed (chargeIds), the pay goes to those
+  // first, oldest first, and the parent only sends the child what is left. A charge bigger than the
+  // pay stays owed for the rest, so the child's chore balance stays below zero until they earn it back.
   r.post('/pay-all', needParent, wrap(async (req, res) => {
-    const child = String((req.body || {}).child || '');
-    const ids = Array.isArray((req.body || {}).ids) ? req.body.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 300) : [];
+    const b = req.body || {};
+    const child = String(b.child || '');
+    const nums = (a) => (Array.isArray(a) ? a.map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 300) : []);
+    const ids = nums(b.ids), chargeIds = nums(b.chargeIds);
     if (!child || !ids.length) return bad(res, 'Nothing to pay.');
-    const x = await pool.query(
-      `UPDATE chores SET status='paid', paid_at=now()
-       WHERE id = ANY($2::int[]) AND claimed_by=$1 AND status='approved' RETURNING amount_cents`, [child, ids]);
-    const totalCents = x.rows.reduce((s, c) => s + (c.amount_cents || 0), 0);
-    if (x.rowCount) push.notify([child], { title: 'You got paid', body: usd(totalCents) + ' for ' + x.rowCount + (x.rowCount === 1 ? ' chore' : ' chores'), tag: 'paid' });
-    res.json({ paid: x.rowCount, totalCents });
+    const db = await pool.connect();
+    let totalCents = 0, appliedCents = 0, paid = 0;
+    const applied = {};
+    try {
+      await db.query('BEGIN');
+      const x = await db.query(
+        `UPDATE chores SET status='paid', paid_at=now()
+         WHERE id = ANY($2::int[]) AND claimed_by=$1 AND status='approved' RETURNING amount_cents`, [child, ids]);
+      paid = x.rowCount;
+      totalCents = x.rows.reduce((s, c) => s + (c.amount_cents || 0), 0);
+      if (chargeIds.length && totalCents > 0) {
+        const owed = await db.query(
+          `SELECT id, amount_cents, settled_cents, owed_to FROM charges
+           WHERE id = ANY($2::int[]) AND child=$1 AND status='owed' AND NOT hidden
+           ORDER BY created_at, id FOR UPDATE`, [child, chargeIds]);
+        let left = totalCents;
+        for (const c of owed.rows) {
+          if (!left) break;
+          const take = Math.min(left, c.amount_cents - c.settled_cents);
+          if (take <= 0) continue;
+          left -= take;
+          applied[c.owed_to] = (applied[c.owed_to] || 0) + take;
+          await db.query(
+            `UPDATE charges SET settled_cents = settled_cents + $2,
+               status = CASE WHEN settled_cents + $2 >= amount_cents THEN 'settled' ELSE status END,
+               settled_how = CASE WHEN settled_cents + $2 >= amount_cents THEN 'pay' ELSE settled_how END,
+               settled_at = CASE WHEN settled_cents + $2 >= amount_cents THEN now() ELSE settled_at END
+             WHERE id=$1`, [c.id, take]);
+        }
+        appliedCents = totalCents - left;
+      }
+      await db.query('COMMIT');
+    } catch (e) {
+      await db.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally { db.release(); }
+    const sendCents = totalCents - appliedCents;
+    if (paid) {
+      const what = usd(totalCents) + ' for ' + paid + (paid === 1 ? ' chore' : ' chores');
+      push.notify([child], { title: 'You got paid', body: appliedCents ? what + ', ' + usd(appliedCents) + ' went to what you owe' : what, tag: 'paid' });
+    }
+    res.json({ paid, totalCents, appliedCents, sendCents, applied });
   }));
+
+  // ---- Cleanup charges (parents) ----
+  // When a parent has to clean up a child's mess, the child pays that parent. The charge comes
+  // out of the child's next chore pay (see pay-all), or a parent marks it paid another way, or drops it.
+  r.post('/charges', needParent, wrap(async (req, res) => {
+    const b = req.body || {};
+    const title = String(b.title || '').trim();
+    const details = String(b.details || '').trim();
+    const cents = parseCharge(b.amount);
+    const child = String(b.child || '');
+    const to = String(b.owedTo || '');
+    if (!title || title.length > 80) return bad(res, 'Say what was cleaned up (80 characters max).');
+    if (details.length > 1500) return bad(res, 'The note is too long (1500 characters max).');
+    if (cents === null) return bad(res, 'The charge must be between $0.01 and $500.');
+    if (!kidNames().includes(child)) return bad(res, 'Pick which child pays.');
+    if (!parentNames().includes(to)) return bad(res, 'Pick which parent gets paid.');
+    const x = await pool.query(
+      `INSERT INTO charges (child, title, details, amount_cents, owed_to, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`, [child, title, details, cents, to, req.user.name]);
+    push.notify([child], { title: 'You owe ' + cap(to), body: title + ' - ' + usd(cents), tag: 'charge' + x.rows[0].id });
+    res.json({ charge: mapCharge(x.rows[0]) });
+  }));
+
+  const chargeAct = (name, sql, after) =>
+    r.post(`/charges/:id/${name}`, needParent, wrap(async (req, res) => {
+      const id = idOf(req);
+      if (!id) return res.status(404).json({ error: 'nocharge' });
+      const x = await pool.query(sql, [id]);
+      if (!x.rowCount) return res.status(409).json({ error: 'state' });
+      if (after) after(x.rows[0]);
+      res.json({ charge: mapCharge(x.rows[0]) });
+    }));
+  // The child paid it off some other way, for example by sending it from their own account.
+  chargeAct('direct',
+    `UPDATE charges SET status='settled', settled_how='direct', settled_cents=amount_cents, settled_at=now()
+     WHERE id=$1 AND status='owed' AND NOT hidden RETURNING *`,
+    (c) => push.notify([c.child], { title: 'Paid off', body: c.title + ' - you do not owe ' + cap(c.owed_to) + ' for this anymore', tag: 'charge' + c.id }));
+  // A parent drops the charge. Whatever was already taken out of pay stays taken.
+  chargeAct('cancel',
+    `UPDATE charges SET status='cancelled', settled_at=now() WHERE id=$1 AND status='owed' AND NOT hidden RETURNING *`,
+    (c) => push.notify([c.child], { title: 'Charge dropped', body: c.title + ' - you do not owe this anymore', tag: 'charge' + c.id }));
+  chargeAct('delete',
+    `UPDATE charges SET hidden=true WHERE id=$1 AND NOT hidden AND status IN ('settled','cancelled') RETURNING *`);
 
   // Clear every finished chore from the list at once (parents). Open, taken and unpaid ones are never touched.
   r.post('/clear-finished', needParent, wrap(async (req, res) => {
     const x = await pool.query(
       "UPDATE chores SET hidden=true WHERE NOT hidden AND status IN ('paid','expired','cancelled','declined')");
-    res.json({ cleared: x.rowCount });
+    const y = await pool.query("UPDATE charges SET hidden=true WHERE NOT hidden AND status IN ('settled','cancelled')");
+    res.json({ cleared: x.rowCount + y.rowCount });
   }));
 
   // ---- Edit a chore after posting it (parents) ----

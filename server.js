@@ -162,7 +162,8 @@ app.post('/api/logout', (req, res) => {
 app.get('/api/me', auth, (req, res) => {
   const people = req.user.role === 'parent' ? loadUsers().filter((u) => (u.accounts || []).length).map((u) => u.name) : [];
   const kids = req.user.role === 'parent' ? loadUsers().filter((u) => u.role === 'child').map((u) => u.name) : [];
-  res.json({ name: req.user.name, role: req.user.role, people, kids });
+  const parents = req.user.role === 'parent' ? loadUsers().filter((u) => u.role === 'parent').map((u) => u.name) : [];
+  res.json({ name: req.user.name, role: req.user.role, people, kids, parents });
 });
 
 app.get('/api/accounts', auth, async (req, res) => {
