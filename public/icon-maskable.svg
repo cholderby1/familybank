@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" fill="#3b5bdb"/><circle cx="256" cy="262" r="190" fill="#4c6ef5"/><g transform="translate(256 256) scale(0.88) translate(-256 -256)">
+<g id="art" stroke="#1d2340" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+  <!-- floor -->
+  <ellipse cx="256" cy="402" rx="190" ry="22" fill="#2f4ac0" stroke="none"/>
+  <!-- dust clouds by left kid -->
+  <g fill="#e9ecf5" stroke="#b9c1d9" stroke-width="4">
+    <circle cx="96" cy="388" r="16"/><circle cx="118" cy="380" r="20"/><circle cx="140" cy="392" r="14"/>
+  </g>
+  <!-- ===== MOM (center) ===== -->
+  <!-- mop handle -->
+  <!-- legs -->
+  <line x1="240" y1="350" x2="232" y2="392" stroke-width="10"/>
+  <line x1="272" y1="350" x2="282" y2="392" stroke-width="10"/>
+  <!-- dress -->
+  <path d="M226 236 h60 l26 120 h-112z" fill="#ff6b8a"/>
+  <!-- apron -->
+  <path d="M240 270 h32 l8 70 h-48z" fill="#fff"/>
+  <!-- mop -->
+  <line x1="330" y1="200" x2="224" y2="392" stroke="#8a5a2b" stroke-width="12"/>
+  <!-- mop head -->
+  <path d="M196 386 q28 -14 56 0 l6 22 q-34 10 -68 0z" fill="#f2f2f2"/>
+  <!-- arms to mop -->
+  <path d="M232 250 q-10 40 28 64 l40 -60" fill="none" stroke="#f1c9a5" stroke-width="14"/>
+  <path d="M282 248 q30 -6 40 -32" fill="none" stroke="#f1c9a5" stroke-width="14"/>
+  <!-- neck + head -->
+  <circle cx="256" cy="196" r="44" fill="#f1c9a5"/>
+  <!-- hair + bun -->
+  <path d="M212 192 q4 -50 44 -50 q40 0 44 50 q-8 -26 -44 -26 q-36 0 -44 26z" fill="#6b3b1f"/>
+  <circle cx="256" cy="140" r="18" fill="#6b3b1f"/>
+  <!-- headband -->
+  <path d="M214 178 q42 -22 84 0" fill="none" stroke="#ffd43b" stroke-width="10"/>
+  <!-- determined eyes -->
+  <path d="M234 190 l14 6 M278 190 l-14 6" stroke-width="5"/>
+  <circle cx="242" cy="202" r="4" fill="#1d2340"/><circle cx="270" cy="202" r="4" fill="#1d2340"/>
+  <!-- gritted teeth -->
+  <rect x="240" y="214" width="32" height="14" rx="4" fill="#fff" stroke-width="4"/>
+  <line x1="256" y1="214" x2="256" y2="228" stroke-width="3"/>
+  <line x1="240" y1="221" x2="272" y2="221" stroke-width="3"/>
+  <!-- sweat -->
+  <g fill="#74c0fc" stroke="#1971c2" stroke-width="3">
+    <path d="M306 168 q10 14 0 22 q-10 -8 0 -22z"/>
+    <path d="M200 176 q10 14 0 22 q-10 -8 0 -22z"/>
+    <path d="M318 196 q8 11 0 18 q-8 -7 0 -18z"/>
+  </g>
+  <!-- ===== LEFT KID with broom ===== -->
+  <line x1="148" y1="350" x2="144" y2="392" stroke-width="8"/>
+  <line x1="168" y1="350" x2="174" y2="392" stroke-width="8"/>
+  <path d="M140 300 h36 l8 54 h-52z" fill="#51cf66"/>
+  <line x1="196" y1="276" x2="138" y2="384" stroke="#8a5a2b" stroke-width="9"/>
+  <path d="M120 374 l34 18 l-14 22 l-36 -14z" fill="#ffd43b"/>
+  <path d="M146 312 q8 22 34 6 l12 -26" fill="none" stroke="#e0a77e" stroke-width="10"/>
+  <circle cx="158" cy="272" r="30" fill="#e0a77e"/>
+  <path d="M128 268 q2 -32 30 -32 q28 0 30 32 q-12 -14 -30 -12 q-18 -2 -30 12z" fill="#2b1a10"/>
+  <circle cx="148" cy="276" r="3.5" fill="#1d2340"/><circle cx="168" cy="276" r="3.5" fill="#1d2340"/>
+  <path d="M148 290 q10 -6 20 0" fill="none" stroke-width="4"/>
+  <path d="M190 252 q8 11 0 18 q-8 -7 0 -18z" fill="#74c0fc" stroke="#1971c2" stroke-width="3"/>
+  <!-- ===== RIGHT KID with giant laundry pile ===== -->
+  <line x1="346" y1="350" x2="342" y2="392" stroke-width="8"/>
+  <line x1="366" y1="350" x2="372" y2="392" stroke-width="8"/>
+  <path d="M338 300 h36 l8 54 h-52z" fill="#ffa94d"/>
+  <circle cx="356" cy="272" r="30" fill="#c68b59"/>
+  <path d="M326 266 q4 -28 30 -28 q26 0 30 28z" fill="#1d1d1d"/>
+  <!-- eyes looking up worried -->
+  <circle cx="347" cy="270" r="3.5" fill="#1d2340"/><circle cx="365" cy="270" r="3.5" fill="#1d2340"/>
+  <ellipse cx="356" cy="289" rx="6" ry="8" fill="#fff" stroke-width="4"/>
+  <!-- arms up -->
+  <path d="M338 306 l-10 -86 M374 306 l10 -86" stroke="#c68b59" stroke-width="10"/>
+  <!-- wobbly laundry stack -->
+  <rect x="316" y="196" width="80" height="26" rx="10" fill="#4dabf7" transform="rotate(-4 356 209)"/>
+  <rect x="322" y="172" width="72" height="26" rx="10" fill="#f783ac" transform="rotate(6 358 185)"/>
+  <rect x="316" y="148" width="78" height="26" rx="10" fill="#fff" transform="rotate(-8 355 161)"/>
+  <rect x="328" y="124" width="64" height="26" rx="10" fill="#ffd43b" transform="rotate(10 360 137)"/>
+  <!-- sock falling -->
+  <path d="M410 150 l10 0 l2 26 l12 6 l-4 9 l-20 -6z" fill="#e64980" stroke-width="4"/>
+  <!-- motion lines -->
+  <path d="M402 120 q10 -6 18 2 M300 120 q-10 -6 -18 2" fill="none" stroke="#fff" stroke-width="5"/>
+</g>
+</g></svg>
