@@ -62,7 +62,9 @@ CREATE TABLE IF NOT EXISTS charges (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   settled_at TIMESTAMPTZ,
   hidden BOOLEAN NOT NULL DEFAULT false
-);`;
+);
+ALTER TABLE charges ADD COLUMN IF NOT EXISTS clean_by TIMESTAMPTZ;
+ALTER TABLE charges ADD COLUMN IF NOT EXISTS cleaned_at TIMESTAMPTZ;`;
 let ready = null;
 const init = () => (ready ||= pool.query(SCHEMA).catch((e) => { ready = null; throw e; }));
 
@@ -74,13 +76,17 @@ const map = (r) => ({
   kind: r.kind, repeats: r.template_id != null,
 });
 // A cleanup charge: a child pays a parent for a mess that parent cleaned up.
-// status: owed (some or all still to pay), settled, cancelled (dropped by a parent).
-// settled_how: pay (taken out of chore pay), direct (paid some other way).
+// status: pending (cleanup timer running: the child can clean up to cancel it),
+//   cleaning (the child says it is cleaned up, waiting for a parent to check),
+//   owed (some or all still to pay), settled, cancelled (dropped by a parent, or cleaned up in time).
+// settled_how: pay (taken out of chore pay), direct (paid some other way), cleaned (cleaned up in time).
 const mapCharge = (r) => ({
   id: r.id, child: r.child, title: r.title, details: r.details, amountCents: r.amount_cents,
   owedTo: r.owed_to, settledCents: r.settled_cents, leftCents: r.amount_cents - r.settled_cents,
   status: r.status, settledHow: r.settled_how, createdBy: r.created_by, createdAt: r.created_at, settledAt: r.settled_at,
+  cleanBy: r.clean_by, cleanedAt: r.cleaned_at,
 });
+const OPEN_CHARGE = "status IN ('pending','cleaning','owed')";
 const mapTemplate = (r) => ({
   id: r.id, title: r.title, details: r.details, amountCents: r.amount_cents,
   assignedTo: r.assigned_to, days: r.days, postTime: hhmm(r.post_time), dueTime: hhmm(r.due_time), active: r.active,
@@ -143,10 +149,13 @@ module.exports = function mount(app, { auth, loadUsers }) {
       : pool.query(`SELECT * FROM chores WHERE NOT hidden AND ((status='open' AND kind='posted' AND (assigned_to IS NULL OR assigned_to=$1))
           OR (claimed_by=$1 AND (status IN ('claimed','done','approved') OR due_at > now() - interval '30 days')))
           ORDER BY due_at LIMIT 300`, [req.user.name]);
+    // A cleanup timer that ran out turns into a charge the child owes. Like expiring chores, this
+    // happens whenever anyone opens the app (there is no timer on the server).
+    await pool.query("UPDATE charges SET status='owed' WHERE status='pending' AND clean_by <= now()");
     const cq = req.user.role === 'parent'
-      ? pool.query(`SELECT * FROM charges WHERE NOT hidden AND (status='owed' OR created_at > now() - interval '30 days')
+      ? pool.query(`SELECT * FROM charges WHERE NOT hidden AND (${OPEN_CHARGE} OR created_at > now() - interval '30 days')
           ORDER BY created_at, id LIMIT 300`)
-      : pool.query(`SELECT * FROM charges WHERE NOT hidden AND child=$1 AND (status='owed' OR created_at > now() - interval '30 days')
+      : pool.query(`SELECT * FROM charges WHERE NOT hidden AND child=$1 AND (${OPEN_CHARGE} OR created_at > now() - interval '30 days')
           ORDER BY created_at, id LIMIT 300`, [req.user.name]);
     const [cr, ch] = await Promise.all([q, cq]);
     res.json({ chores: cr.rows.map(map), charges: ch.rows.map(mapCharge), limit: LIMIT });
@@ -322,6 +331,9 @@ module.exports = function mount(app, { auth, loadUsers }) {
   // ---- Cleanup charges (parents) ----
   // When a parent has to clean up a child's mess, the child pays that parent. The charge comes
   // out of the child's next chore pay (see pay-all), or a parent marks it paid another way, or drops it.
+  // With a cleanup timer (cleanMinutes), the child first gets a chance to clean it up themselves:
+  // if a parent confirms it is cleaned up, the charge is removed; if time runs out, it is owed.
+  const clock = (d) => new Date(d).toLocaleTimeString('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });
   r.post('/charges', needParent, wrap(async (req, res) => {
     const b = req.body || {};
     const title = String(b.title || '').trim();
@@ -334,10 +346,17 @@ module.exports = function mount(app, { auth, loadUsers }) {
     if (cents === null) return bad(res, 'The charge must be between $0.01 and $500.');
     if (!kidNames().includes(child)) return bad(res, 'Pick which child pays.');
     if (!parentNames().includes(to)) return bad(res, 'Pick which parent gets paid.');
+    const mins = Number(b.cleanMinutes || 0);
+    if (!Number.isInteger(mins) || mins < 0 || mins > 1440 || (mins > 0 && mins < 5)) return bad(res, 'Pick a cleanup time between 5 minutes and 24 hours, or no timer.');
     const x = await pool.query(
-      `INSERT INTO charges (child, title, details, amount_cents, owed_to, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`, [child, title, details, cents, to, req.user.name]);
-    push.notify([child], { title: 'You owe ' + cap(to), body: title + ' - ' + usd(cents), tag: 'charge' + x.rows[0].id });
+      `INSERT INTO charges (child, title, details, amount_cents, owed_to, created_by, status, clean_by)
+       VALUES ($1,$2,$3,$4,$5,$6, CASE WHEN $7::int > 0 THEN 'pending' ELSE 'owed' END,
+               CASE WHEN $7::int > 0 THEN now() + make_interval(mins => $7::int) END) RETURNING *`,
+      [child, title, details, cents, to, req.user.name, mins]);
+    const g = x.rows[0];
+    push.notify([child], g.status === 'pending'
+      ? { title: 'Clean it up by ' + clock(g.clean_by), body: title + ' - or you pay ' + cap(to) + ' ' + usd(cents), tag: 'charge' + g.id }
+      : { title: 'You owe ' + cap(to), body: title + ' - ' + usd(cents), tag: 'charge' + g.id });
     res.json({ charge: mapCharge(x.rows[0]) });
   }));
 
@@ -353,12 +372,35 @@ module.exports = function mount(app, { auth, loadUsers }) {
   // The child paid it off some other way, for example by sending it from their own account.
   chargeAct('direct',
     `UPDATE charges SET status='settled', settled_how='direct', settled_cents=amount_cents, settled_at=now()
-     WHERE id=$1 AND status='owed' AND NOT hidden RETURNING *`,
+     WHERE id=$1 AND ${OPEN_CHARGE} AND NOT hidden RETURNING *`,
     (c) => push.notify([c.child], { title: 'Paid off', body: c.title + ' - you do not owe ' + cap(c.owed_to) + ' for this anymore', tag: 'charge' + c.id }));
   // A parent drops the charge. Whatever was already taken out of pay stays taken.
   chargeAct('cancel',
-    `UPDATE charges SET status='cancelled', settled_at=now() WHERE id=$1 AND status='owed' AND NOT hidden RETURNING *`,
+    `UPDATE charges SET status='cancelled', settled_at=now() WHERE id=$1 AND ${OPEN_CHARGE} AND NOT hidden RETURNING *`,
     (c) => push.notify([c.child], { title: 'Charge dropped', body: c.title + ' - you do not owe this anymore', tag: 'charge' + c.id }));
+  // A parent checked and it is cleaned up (whether or not the child tapped), so the charge is removed.
+  chargeAct('clean-ok',
+    `UPDATE charges SET status='cancelled', settled_how='cleaned', settled_at=now()
+     WHERE id=$1 AND status IN ('pending','cleaning') AND NOT hidden RETURNING *`,
+    (c) => push.notify([c.child], { title: 'Charge removed', body: c.title + ' - thanks for cleaning up', tag: 'charge' + c.id }));
+  // Not cleaned up yet: back to the timer, or owed if the time is up.
+  chargeAct('clean-no',
+    `UPDATE charges SET status = CASE WHEN clean_by > now() THEN 'pending' ELSE 'owed' END, cleaned_at=NULL
+     WHERE id=$1 AND status='cleaning' AND NOT hidden RETURNING *`,
+    (c) => push.notify([c.child], c.status === 'pending'
+      ? { title: 'Not cleaned up yet', body: c.title + ' - finish by ' + clock(c.clean_by), tag: 'charge' + c.id }
+      : { title: 'You owe ' + cap(c.owed_to), body: c.title + ' was not cleaned up in time - ' + usd(c.amount_cents - c.settled_cents), tag: 'charge' + c.id }));
+  // The child says they cleaned it up, before the timer ran out. A parent then checks.
+  r.post('/charges/:id/cleaned', needChild, wrap(async (req, res) => {
+    const id = idOf(req);
+    if (!id) return res.status(404).json({ error: 'nocharge' });
+    const x = await pool.query(
+      `UPDATE charges SET status='cleaning', cleaned_at=now()
+       WHERE id=$1 AND child=$2 AND status='pending' AND clean_by > now() AND NOT hidden RETURNING *`, [id, req.user.name]);
+    if (!x.rowCount) return res.status(409).json({ error: 'state' });
+    push.notify(parentNames(), { title: 'Check this cleanup', body: cap(req.user.name) + ' cleaned up: ' + x.rows[0].title, tag: 'charge' + id });
+    res.json({ charge: mapCharge(x.rows[0]) });
+  }));
   chargeAct('delete',
     `UPDATE charges SET hidden=true WHERE id=$1 AND NOT hidden AND status IN ('settled','cancelled') RETURNING *`);
 
