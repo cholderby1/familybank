@@ -242,6 +242,7 @@ const ERRORS = {
   forbidden: 'That chore is not for you.',
   state: 'That chore changed. The list has been refreshed.',
   nochore: 'That chore is gone.',
+  nocharge: 'That charge is gone.',
   nodb: 'Chores are not set up yet (no database connected).',
   db: 'The chore database is not reachable right now. Try again in a minute.',
   pending: 'You already have several waiting for a parent to check. Wait until they are looked at.',
@@ -401,6 +402,54 @@ function chargeCard(g) {
     : 'Dropped' + (g.settledCents ? ' after ' + cents(g.settledCents) + ' was paid.' : '.')));
   return card;
 }
+// Parent editing a charge: 'g' + id in `editing`, so the 30-second refresh leaves the form alone.
+function withChargeEdit(decorate) {
+  return (card, g) => {
+    if (editing === 'g' + g.id) { shownEdit = true; card.append(chargeEditForm(g)); return; }
+    if (decorate) decorate(card, g);
+    card.append(actionBtn('Edit', 'alt', () => openTool('g' + g.id, null)));
+  };
+}
+function chargeEditForm(g) {
+  const form = el('form', 'toolForm');
+  const k = 'g' + g.id;
+  form.append(el('strong', null, 'Edit this charge'));
+  const title = field(form, k + 'Title', 'What had to be cleaned up?', textBox(g.title, 80));
+  let child = null, to = null;
+  if (!g.settledCents) {
+    child = field(form, k + 'Child', 'Who pays', kidPicker(g.child, 'Pick a child'));
+    child.required = true;
+  }
+  const pay = field(form, k + 'Amount', 'Amount ($)', payBox(g.amountCents));
+  pay.min = g.settledCents ? (g.settledCents / 100).toFixed(2) : '0.01';
+  if (!g.settledCents) {
+    to = document.createElement('select');
+    (me.parents || []).forEach((p) => to.append(new Option(cap(p), p)));
+    to.value = g.owedTo;
+    field(form, k + 'To', 'Who gets paid', to);
+  }
+  if (g.settledCents) form.append(el('p', 'sub', cents(g.settledCents) + ' is already paid toward this, so who pays and who gets paid stay the same.'));
+  const timer = document.createElement('select');
+  const keep = g.status === 'pending' ? 'Keep the timer as it is' : g.status === 'cleaning' ? 'Keep it waiting for your check' : 'No timer (keep it owed)';
+  timer.append(new Option(keep, ''));
+  if (g.status !== 'owed') timer.append(new Option('Remove the timer (owed now)', '0'));
+  if (!g.settledCents) [[5, '5 minutes'], [10, '10 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours'], [240, '4 hours']]
+    .forEach(([m, l]) => timer.append(new Option((g.status === 'owed' ? 'Give ' : 'Restart with ') + l + ' to clean up', String(m))));
+  field(form, k + 'Timer', 'Cleanup timer', timer);
+  const details = field(form, k + 'Details', 'Note (optional, they will see it)', notesBox(g.details));
+  form.append(el('p', 'sub', 'They will get a notice that it changed.'));
+  const save = formButtons(form, 'Save changes');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const body = { title: title.value, details: details.value, amount: pay.value };
+    if (child) body.child = child.value;
+    if (to) body.owedTo = to.value;
+    if (timer.value !== '') body.cleanMinutes = Number(timer.value);
+    sendTool(form, save, `/api/chores/charges/${g.id}/edit`, body);
+  });
+  return form;
+}
+
 function chargeSection(box, title, list, decorate, short) {
   if (!list.length) return;
   box.append(jumpHeading(title, short, list.length));
@@ -623,14 +672,14 @@ function renderChores() {
     }, { edit: true }), 'To review');
     // Cleanup charges with a timer still running, or waiting for a parent to check the cleanup.
     const timers = lastCharges.filter((g) => g.status === 'cleaning').concat(lastCharges.filter((g) => g.status === 'pending'));
-    chargeSection(box, 'Cleanup timers', timers, (card, g) => {
+    chargeSection(box, 'Cleanup timers', timers, withChargeEdit((card, g) => {
       card.append(actionBtn(g.status === 'cleaning' ? 'Looks good, remove charge' : 'Cleaned up, remove charge', '', () => doCharge(g.id, 'clean-ok')));
       if (g.status === 'cleaning') card.append(actionBtn('Not clean yet', 'alt', () => doCharge(g.id, 'clean-no')));
       card.append(actionBtn('Drop charge', 'alt', async () => {
         if (!confirm('Drop "' + g.title + '"? ' + cap(g.child) + ' will not owe anything for it.')) return;
         await doCharge(g.id, 'cancel');
       }));
-    }, 'Timers');
+    }), 'Timers');
     // Approved chores, one group per child, with a total and a button to mark the whole group paid.
     const approved = by('approved');
     [...new Set(approved.map((c) => c.claimedBy))].forEach((kid) => {
@@ -663,7 +712,7 @@ function renderChores() {
     // What each child owes for cleanups, one group per child.
     [...new Set(lastCharges.filter((g) => g.status === 'owed').map((g) => g.child))].forEach((kid) => {
       const owed = owedBy(kid);
-      chargeSection(box, cap(kid) + ' owes ' + cents(leftOf(owed)), owed, (card, g) => {
+      chargeSection(box, cap(kid) + ' owes ' + cents(leftOf(owed)), owed, withChargeEdit((card, g) => {
         card.append(actionBtn('Paid off another way', 'alt', async () => {
           if (!confirm('Mark "' + g.title + '" paid off? Use this if ' + cap(kid) + ' paid ' + cap(g.owedTo) + ' some other way, so it does not come out of chore pay.')) return;
           await doCharge(g.id, 'direct');
@@ -672,7 +721,7 @@ function renderChores() {
           if (!confirm('Drop "' + g.title + '"? ' + cap(kid) + ' will not owe the ' + cents(g.leftCents) + ' that is left.')) return;
           await doCharge(g.id, 'cancel');
         }));
-      }, cap(kid) + ' owes');
+      }), cap(kid) + ' owes');
       box.append(el('p', 'meta', 'This comes out of ' + cap(kid) + '\'s next chore pay when you tap Mark all paid.'));
     });
     section(box, 'In progress', by('claimed'), parentTools((card, c) => {
